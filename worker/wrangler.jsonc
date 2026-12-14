@@ -1,0 +1,52 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "tether-gateway",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-14",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "vars": {
+    "GATEWAY_PUBLIC_URL": "http://127.0.0.1:8787"
+  },
+  // Replace placeholder IDs with real Cloudflare resource IDs before remote deploy.
+  // Secrets (never put in wrangler.jsonc): GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
+  // GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, SESSION_SECRET -> set via `wrangler secret put`.
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV",
+      "id": "00000000000000000000000000000000"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tether-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "USER_HUB",
+        "class_name": "UserHubDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["UserHubDO"]
+    }
+  ]
+}

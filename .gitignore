@@ -1,0 +1,31 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Secrets & local env
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+
+# Node / Cloudflare Worker
+worker/node_modules/
+worker/.wrangler/
+worker/dist/
+worker/coverage/
+worker/*.tsbuildinfo
+
+# Go Agent
+agent/bin/
+agent/dist/
+agent/tether
+agent/coverage.out
+
+# Temp & logs
+*.log
+tmp/
