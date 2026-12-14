@@ -30,7 +30,7 @@ Deployed as a single Cloudflare Worker (`tether-gateway`) with four bindings:
 1. **`OAUTH_KV` (Workers KV)**:
    - Backing store for `@cloudflare/workers-oauth-provider` (DCR clients, OAuth authorization codes, access/refresh tokens, grants).
    - Short-lived upstream OAuth transaction state (mapping short `upstream_state` tokens to full Gemini `AuthRequest` payloads that may contain ≥4 KiB `state` strings).
-   - Short-lived web session cookies for `/device` and `/dashboard` (or HMAC-signed stateless cookies + KV revocation; see Section 4.4).
+   - Short-lived web session cookies for `/device` and `/` (`/dashboard`) (or HMAC-signed stateless cookies + KV revocation; see Section 4.4).
 2. **`DB` (Cloudflare D1)**:
    - `users`: Canonical user accounts linked to Google/GitHub subjects (`user_id` = UUIDv4).
    - `device_codes`: Ephemeral RFC 8628-style Device Flow authorization codes (`tether login`).
@@ -130,7 +130,7 @@ The Worker wraps its root handler in `new OAuthProvider<Env>({ ... })`:
 
 - `apiRoute: "/mcp"`
 - `apiHandler`: MCP Streamable HTTP handler (receives verified user identity via `ctx.props`: `{ userId, email, name, provider }`).
-- `defaultHandler`: Control plane & UI handler (`/authorize`, `/auth/google/*`, `/auth/github/*`, `/agent/connect`, `/api/device/*`, `/device`, `/dashboard`, `/api/devices/*`, `/api/audit`, `/health`).
+- `defaultHandler`: Control plane & UI handler (`/authorize`, `/auth/google/*`, `/auth/github/*`, `/oauth/login/{google|github}`, `/oauth/callback/{google|github}`, `/agent/connect`, `/api/device/*`, `/device`, `/device/decision`, `/`, `/dashboard`, `/api/devices/*`, `/api/audit`, `/health`).
 - `authorizeEndpoint: "/authorize"`
 - `tokenEndpoint: "/oauth/token"`
 - `clientRegistrationEndpoint: "/oauth/register"` (Dynamic Client Registration, RFC 7591)
@@ -152,7 +152,7 @@ Tether avoids any loss or rejection via **indirection through `OAUTH_KV`**:
    - If the user's browser already has a valid Tether web session cookie, `/authorize` renders the OAuth consent page directly (preserving the pending `AuthRequest` in `OAUTH_KV` under a 32-byte random `txn_id`, TTL 10 min).
 2. If the user is not yet logged into Tether, `/authorize` displays "Continue with Google" / "Continue with GitHub" buttons carrying only the short `txn_id`.
 3. When redirecting to Google or GitHub, Tether sends `state = txn_id` (64 hex chars — tiny and opaque).
-4. On `/auth/{google|github}/callback`, Tether verifies `state === txn_id` (plus CSRF cookie binding via `crypto.subtle.timingSafeEqual`), exchanges the upstream code for user profile, upserts the user in D1 `users`, establishes the web session cookie, loads the original `AuthRequest` (with the full ≥ 4 KiB Gemini `state`) from `OAUTH_KV`, and redirects back to the consent confirmation / `env.OAUTH_PROVIDER.completeAuthorization(...)`.
+4. On `/oauth/callback/{google|github}` (also accepting `/auth/{google|github}/callback`), Tether verifies `state === txn_id` (plus CSRF cookie binding via `crypto.subtle.timingSafeEqual`), exchanges the upstream code for user profile, upserts the user in D1 `users`, establishes the web session cookie, loads the original `AuthRequest` (with the full ≥ 4 KiB Gemini `state`) from `OAUTH_KV`, and redirects back to the consent confirmation / `env.OAUTH_PROVIDER.completeAuthorization(...)`.
 5. `completeAuthorization` redirects back to Gemini's `redirect_uri` with the exact untouched original `state`.
 
 ### 4.3 CLI Device Flow (`tether login`)
@@ -171,8 +171,8 @@ Uses an RFC 8628-inspired flow so headless servers and terminals never paste sec
 
 ### 4.4 Web Session Cookies & CSRF
 
-- Web dashboard (`/dashboard`, `/device`, `/api/devices/*`, `/api/audit`) uses an `HttpOnly; Secure; SameSite=Lax` cookie signed with HMAC-SHA256 (`SESSION_SECRET`) containing `{ userId, exp, sid }`.
-- State-changing browser requests (`POST /device/approve`, `PATCH /api/devices/:id`, `DELETE /api/devices/:id`) verify `Origin` matches the Worker origin and check a double-submit / synchronizer CSRF token.
+- Web dashboard (`/`, `/dashboard`, `/device`, `/api/devices/*`, `/api/audit`) uses an `HttpOnly; Secure; SameSite=Lax` cookie signed with HMAC-SHA256 (`SESSION_SECRET`) containing `{ userId, exp, sid }`.
+- State-changing browser requests (`POST /device`, `POST /device/decision`, `PATCH /api/devices/:id`, `DELETE /api/devices/:id`) verify `Origin` matches the Worker origin and check a double-submit / synchronizer CSRF token.
 
 ---
 

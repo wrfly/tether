@@ -458,11 +458,11 @@ Starts a device login transaction. Unauthenticated.
   }
   ```
 
-#### `GET /device` & `POST /device/decision`
+#### `GET /device` & `POST /device` (alias: `POST /device/decision`)
 Browser verification page:
 - Requires authenticated web session (redirects to Google/GitHub login preserving `?code=XXXX-XXXX`).
 - Displays the `user_code`, requested `device_name`, OS/arch, editable display name, and **Approve** / **Deny** buttons with CSRF token.
-- `POST /device/decision` updates D1 `device_codes.status` to `approved` or `denied`.
+- `POST /device` (or `POST /device/decision`) updates D1 `device_codes.status` to `approved` or `denied`.
 
 #### `POST /api/device/token`
 Polled by `tether login` every `interval` seconds.
@@ -495,7 +495,7 @@ All `/api/devices*` and `/api/audit` endpoints require a valid Tether web sessio
 
 | Method & Path | Description | Request Body | Response (`200 OK`) |
 | :--- | :--- | :--- | :--- |
-| `GET /dashboard` | Minimal server-rendered HTML management UI | — | HTML page |
+| `GET /` / `GET /dashboard` | Minimal server-rendered HTML management UI | — | HTML page |
 | `GET /api/devices` | List user's active devices merged with live online status from `UserHubDO` | — | `{ "devices": MachineInfo[] }` |
 | `PATCH /api/devices/:deviceId` | Rename machine or set as default | `{ "name"?: string, "is_default"?: boolean }` | `{ "device": MachineInfo }` |
 | `DELETE /api/devices/:deviceId` | Revoke device in D1 and disconnect active WSS in `UserHubDO` | — | `{ "revoked": true, "device_id": string }` |
