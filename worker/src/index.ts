@@ -21,9 +21,10 @@ import {
   handleDevicesListGet,
   handleDeviceTokenPost,
 } from "./device-api";
-import { getPublicOrigin, logEvent, type TetherEnv } from "./env";
+import { getPublicOrigin, isLoopbackHostname, logEvent, type TetherEnv } from "./env";
 import { mcpApiHandler } from "./mcp";
 import { MCP_TOOLS, PROTOCOL_VERSION } from "./protocol";
+import { dashboardScriptResponse } from "./ui";
 
 export { UserHubDO } from "./user-hub";
 export type {
@@ -129,6 +130,11 @@ const controlPlaneHandler: ExportedHandler<TetherEnv> & {
         return handleDeviceDecisionPost(request, env);
       }
 
+      // Same-origin dashboard script (no inline scripts allowed by CSP)
+      if (pathname === "/assets/dashboard.js" && method === "GET") {
+        return dashboardScriptResponse();
+      }
+
       // Web Device Management Console & authenticated APIs
       if ((pathname === "/" || pathname === "/dashboard") && method === "GET") {
         return handleDashboardGet(request, env);
@@ -139,7 +145,12 @@ const controlPlaneHandler: ExportedHandler<TetherEnv> & {
       }
 
       if (pathname.startsWith("/api/devices/")) {
-        const deviceId = decodeURIComponent(pathname.slice("/api/devices/".length)).trim();
+        let deviceId = "";
+        try {
+          deviceId = decodeURIComponent(pathname.slice("/api/devices/".length)).trim();
+        } catch {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
         if (!deviceId || deviceId.includes("/")) {
           return Response.json({ error: "not_found" }, { status: 404 });
         }
@@ -196,6 +207,38 @@ function createOAuthProvider(publicOrigin: string): OAuthProvider<TetherEnv> {
 export default {
   async fetch(request: Request, env: TetherEnv, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+
+    // Health liveness endpoint works even on internal/plaintext probes before OAuthProvider.
+    if (url.pathname === "/health" && request.method === "GET") {
+      return Response.json({
+        ok: true,
+        service: "tether-gateway",
+        protocol_version: PROTOCOL_VERSION,
+        tools_count: MCP_TOOLS.length,
+      });
+    }
+
+    // Enforce HTTPS on non-loopback hosts before OAuthProvider or cookie/token handling.
+    if (url.protocol === "http:" && !isLoopbackHostname(url.hostname)) {
+      if (
+        (request.method === "GET" || request.method === "HEAD") &&
+        request.headers.get("Upgrade")?.toLowerCase() !== "websocket" &&
+        !url.pathname.startsWith("/api/") &&
+        url.pathname !== "/mcp" &&
+        url.pathname !== "/agent/connect"
+      ) {
+        const httpsUrl = new URL(request.url);
+        httpsUrl.protocol = "https:";
+        return Response.redirect(httpsUrl.toString(), 301);
+      }
+      return Response.json(
+        {
+          error: "https_required",
+          message: "Plaintext HTTP is not allowed for non-loopback hosts; use HTTPS.",
+        },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
 
     // MCP Streamable HTTP method enforcement before OAuthProvider auth check:
     // GET /mcp -> 405 (stateless JSON responses over POST /mcp), DELETE /mcp -> 204.

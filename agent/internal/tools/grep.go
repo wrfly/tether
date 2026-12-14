@@ -2,7 +2,9 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -18,6 +20,8 @@ const (
 	defaultGrepMaxMatches   = 100
 	maxGrepMaxMatches       = 500
 	maxGrepContextLines     = 10
+	maxGrepFileBytes        = int64(16 * 1024 * 1024) // 16 MiB per-file safety cap
+	maxGrepLineBytes        = 1 * 1024 * 1024         // 1 MiB per-line safety cap
 	grepOutputEarlyStopSize = protocol.MaxToolOutputBytes + 8192
 )
 
@@ -98,7 +102,7 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 	if err != nil {
 		return toolOutput{}, err
 	}
-	info, err := os.Stat(resolved)
+	info, err := os.Lstat(resolved)
 	if err != nil {
 		return toolOutput{}, mapOSError(err, searchPath)
 	}
@@ -122,8 +126,8 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 			}
 		}
 
-		binary, err := isBinaryFile(filePath)
-		if err != nil || binary {
+		st, stErr := os.Lstat(filePath)
+		if stErr != nil || !st.Mode().IsRegular() || st.Size() > maxGrepFileBytes {
 			return nil
 		}
 
@@ -133,8 +137,28 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 		}
 		defer f.Close()
 
+		finfo, fiErr := f.Stat()
+		if fiErr != nil || !finfo.Mode().IsRegular() || finfo.Size() > maxGrepFileBytes {
+			return nil
+		}
+
+		// Sniff first 512 bytes for binary detection without reopening.
+		sniff := make([]byte, binarySniffBytes)
+		n, sniffErr := io.ReadFull(f, sniff)
+		if sniffErr != nil && sniffErr != io.EOF && sniffErr != io.ErrUnexpectedEOF {
+			return nil
+		}
+		sniff = sniff[:n]
+		if isBinaryData(sniff, n == binarySniffBytes) {
+			return nil
+		}
+
 		filesSearched++
-		reader := bufio.NewReaderSize(f, 32*1024)
+		remLimit := maxGrepFileBytes - int64(n)
+		if remLimit < 0 {
+			remLimit = 0
+		}
+		reader := bufio.NewReaderSize(io.MultiReader(bytes.NewReader(sniff), io.LimitReader(f, remLimit)), 32*1024)
 
 		beforeBuf := make([]grepLine, 0, contextLines)
 		afterRem := 0
@@ -152,15 +176,17 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			rawLine, readErr := reader.ReadString('\n')
-			if readErr != nil && readErr != io.EOF {
+			line, nBytes, _, eof, readErr := readBoundedLine(ctx, reader, maxGrepLineBytes, 0)
+			if readErr != nil {
+				if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+					return readErr
+				}
 				return nil
 			}
-			if readErr == io.EOF && rawLine == "" {
+			if nBytes == 0 && eof {
 				break
 			}
 			lineNum++
-			line := strings.TrimSuffix(strings.TrimSuffix(rawLine, "\n"), "\r")
 
 			if re.MatchString(line) {
 				if totalMatches >= maxMatches {
@@ -229,7 +255,7 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 				}
 			}
 
-			if readErr == io.EOF {
+			if eof {
 				break
 			}
 		}
@@ -237,6 +263,17 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 	}
 
 	if !info.IsDir() {
+		if !info.Mode().IsRegular() {
+			return toolOutput{
+				text: "",
+				data: map[string]any{
+					"matches":        0,
+					"files_searched": 0,
+					"capped":         false,
+					"truncated":      false,
+				},
+			}, nil
+		}
 		if err := searchFile(resolved, e.guard.RelPath(resolved)); err != nil {
 			return toolOutput{}, err
 		}
@@ -309,6 +346,9 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 					continue
 				}
 
+				if !entryInfo.Mode().IsRegular() || entryInfo.Size() > maxGrepFileBytes {
+					continue
+				}
 				if err := searchFile(targetPath, e.guard.RelPath(fullPath)); err != nil {
 					return err
 				}

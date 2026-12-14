@@ -12,6 +12,7 @@ export interface OAuthUserProps {
 
 export interface TetherEnv extends Env {
   OAUTH_PROVIDER?: OAuthHelpers;
+  GATEWAY_PUBLIC_URL?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
   GITHUB_CLIENT_ID?: string;
@@ -33,9 +34,9 @@ export function isDevMode(env: TetherEnv): boolean {
 /**
  * Resolves the canonical public origin for metadata, redirect URIs, and cookies.
  *
- * Uses GATEWAY_PUBLIC_URL when explicitly set to a non-loopback origin (or when
- * the request itself is non-HTTPS/non-loopback); otherwise uses the request's
- * own canonical origin so HTTPS production hosts and test hosts work seamlessly.
+ * Uses GATEWAY_PUBLIC_URL when explicitly configured to a non-loopback HTTPS origin,
+ * or to a loopback origin when the incoming request itself is loopback. Never allows
+ * a non-loopback host to be downgraded to an insecure http:// or loopback origin.
  */
 export function getPublicOrigin(request: Request, env: TetherEnv): string {
   const reqUrl = new URL(request.url);
@@ -44,22 +45,26 @@ export function getPublicOrigin(request: Request, env: TetherEnv): string {
   if (configured) {
     try {
       const cfgUrl = new URL(configured);
+      const cfgIsHttps = cfgUrl.protocol === "https:";
       const cfgIsLoopback = isLoopbackHostname(cfgUrl.hostname);
       const reqIsHttps = reqUrl.protocol === "https:";
       const reqIsLoopback = isLoopbackHostname(reqUrl.hostname);
 
-      if (!cfgIsLoopback) {
+      if (cfgIsHttps && !cfgIsLoopback) {
         return cfgUrl.origin;
       }
-      if (!reqIsHttps && !reqIsLoopback) {
-        return cfgUrl.origin;
-      }
-      if (!reqIsHttps && reqIsLoopback) {
-        return reqUrl.origin;
+      if (cfgIsLoopback && reqIsLoopback) {
+        return reqIsHttps ? reqUrl.origin : cfgUrl.origin;
       }
     } catch {
       // Ignore malformed configured URL and fall back to request origin.
     }
+  }
+
+  if (reqUrl.protocol === "http:" && !isLoopbackHostname(reqUrl.hostname)) {
+    const upgraded = new URL(reqUrl.toString());
+    upgraded.protocol = "https:";
+    return upgraded.origin;
   }
 
   return reqUrl.origin;

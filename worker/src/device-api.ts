@@ -1,12 +1,13 @@
 import {
   buildCsrfCookie,
   CSRF_COOKIE_NAME,
+  generateCsrfToken,
   generateUserCode,
   getAuthenticatedSession,
+  isValidCsrfToken,
   normalizeUserCode,
   parseCookies,
   randomBase64Url,
-  randomHex,
   sha256Hex,
   verifyCsrf,
 } from "./crypto";
@@ -56,10 +57,10 @@ function ensureCsrfToken(
 ): { csrfToken: string; setCookieHeader?: string } {
   const cookies = parseCookies(request);
   const existing = cookies[CSRF_COOKIE_NAME];
-  if (existing) {
+  if (isValidCsrfToken(existing)) {
     return { csrfToken: existing };
   }
-  const fresh = randomHex(24);
+  const fresh = generateCsrfToken();
   return {
     csrfToken: fresh,
     setCookieHeader: buildCsrfCookie(fresh, request, env),

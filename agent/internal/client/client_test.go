@@ -21,11 +21,16 @@ import (
 
 func TestBuildConnectURL(t *testing.T) {
 	cases := map[string]string{
-		"https://gw.example.com":               "wss://gw.example.com/agent/connect",
-		"https://gw.example.com/":              "wss://gw.example.com/agent/connect",
-		"http://127.0.0.1:8787":                "ws://127.0.0.1:8787/agent/connect",
-		"https://gw.example.com/v1":            "wss://gw.example.com/v1/agent/connect",
-		"wss://gw.example.com/agent/connect":   "wss://gw.example.com/agent/connect",
+		"https://gw.example.com":             "wss://gw.example.com/agent/connect",
+		"https://gw.example.com/":            "wss://gw.example.com/agent/connect",
+		"http://127.0.0.1:8787":              "ws://127.0.0.1:8787/agent/connect",
+		"http://localhost:8787":              "ws://localhost:8787/agent/connect",
+		"http://[::1]:8787":                  "ws://[::1]:8787/agent/connect",
+		"ws://127.0.0.1:8787":                "ws://127.0.0.1:8787/agent/connect",
+		"ws://localhost:8787":                "ws://localhost:8787/agent/connect",
+		"ws://[::1]:8787":                    "ws://[::1]:8787/agent/connect",
+		"https://gw.example.com/v1":          "wss://gw.example.com/v1/agent/connect",
+		"wss://gw.example.com/agent/connect": "wss://gw.example.com/agent/connect",
 	}
 	for in, want := range cases {
 		got, err := BuildConnectURL(in)
@@ -34,6 +39,20 @@ func TestBuildConnectURL(t *testing.T) {
 		}
 		if got != want {
 			t.Fatalf("BuildConnectURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	// [M6] Plaintext http:// and ws:// MUST be rejected for non-loopback hosts.
+	rejected := []string{
+		"http://gw.example.com",
+		"ws://gw.example.com/agent/connect",
+		"http://10.0.0.5:8787",
+		"ws://192.168.1.20:8787",
+		"http://127.0.0.2:8787",
+	}
+	for _, bad := range rejected {
+		if got, err := BuildConnectURL(bad); err == nil {
+			t.Fatalf("expected BuildConnectURL(%q) to reject non-loopback plaintext URL, got %q", bad, got)
 		}
 	}
 }
@@ -444,6 +463,26 @@ func TestClientStopsReconnectingOnFatalStatuses(t *testing.T) {
 			},
 			wantErrIs: ErrSessionSuperseded,
 		},
+		{
+			name: "close_4003_protocol_error",
+			handler: func(w http.ResponseWriter, r *http.Request, hits *atomic.Int32) {
+				hits.Add(1)
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				_, _, _ = conn.Read(r.Context()) // hello
+				ackBytes, _ := json.Marshal(protocol.HelloAckFrame{
+					Type:            protocol.FrameTypeHelloAck,
+					ProtocolVersion: protocol.ProtocolVersion,
+					DeviceID:        "dev-1",
+					Name:            "box",
+				})
+				_ = conn.Write(r.Context(), websocket.MessageText, ackBytes)
+				_ = conn.Close(websocket.StatusCode(protocol.WSCloseProtocolError), "PROTOCOL_ERROR")
+			},
+			wantErrIs: ErrProtocolFatal,
+		},
 	}
 
 	for _, tc := range tests {
@@ -479,9 +518,153 @@ func TestClientStopsReconnectingOnFatalStatuses(t *testing.T) {
 			if !errors.Is(err, tc.wantErrIs) {
 				t.Fatalf("expected error %v, got %v", tc.wantErrIs, err)
 			}
+			if !IsFatal(err) {
+				t.Fatalf("expected IsFatal(%v) == true", err)
+			}
 			if got := hits.Load(); got != 1 {
 				t.Fatalf("expected exactly 1 connection attempt (no reconnect), got %d", got)
 			}
 		})
+	}
+}
+
+type concurrencyTrackingExecutor struct {
+	delay     time.Duration
+	active    atomic.Int32
+	maxActive atomic.Int32
+}
+
+func (e *concurrencyTrackingExecutor) Execute(ctx context.Context, call protocol.ToolCallFrame) protocol.ToolResultFrame {
+	cur := e.active.Add(1)
+	defer e.active.Add(-1)
+	for {
+		prev := e.maxActive.Load()
+		if cur <= prev || e.maxActive.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	timer := time.NewTimer(e.delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return protocol.ToolResultFrame{
+			Type:   protocol.FrameTypeToolResult,
+			CallID: call.CallID,
+			OK:     false,
+			Error:  &protocol.ProtocolError{Code: protocol.ErrToolCancelled, Message: "cancelled"},
+		}
+	case <-timer.C:
+		return protocol.ToolResultFrame{
+			Type:   protocol.FrameTypeToolResult,
+			CallID: call.CallID,
+			OK:     true,
+			Text:   "done:" + call.CallID,
+		}
+	}
+}
+
+func TestClientBoundedConcurrentToolDispatch(t *testing.T) {
+	exec := &concurrencyTrackingExecutor{delay: 50 * time.Millisecond}
+
+	const maxConc = 2
+	const totalCalls = 6
+
+	var (
+		mu      sync.Mutex
+		results = make(map[string]protocol.ToolResultFrame)
+		doneCh  = make(chan struct{})
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		ctx := r.Context()
+		if _, _, err := conn.Read(ctx); err != nil {
+			return
+		}
+		ackBytes, _ := json.Marshal(protocol.HelloAckFrame{
+			Type:                 protocol.FrameTypeHelloAck,
+			ProtocolVersion:      protocol.ProtocolVersion,
+			DeviceID:             "dev-conc",
+			Name:                 "conc-box",
+			HeartbeatIntervalSec: 30,
+		})
+		_ = conn.Write(ctx, websocket.MessageText, ackBytes)
+
+		for i := 0; i < totalCalls; i++ {
+			b, _ := json.Marshal(protocol.ToolCallFrame{
+				Type:      protocol.FrameTypeToolCall,
+				CallID:    "call-" + string(rune('a'+i)),
+				Tool:      protocol.ToolRead,
+				Args:      map[string]any{"path": "x"},
+				TimeoutMs: 5000,
+			})
+			_ = conn.Write(ctx, websocket.MessageText, b)
+		}
+
+		for {
+			_, msg, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var res protocol.ToolResultFrame
+			if err := json.Unmarshal(msg, &res); err == nil && res.Type == protocol.FrameTypeToolResult {
+				mu.Lock()
+				results[res.CallID] = res
+				complete := len(results) == totalCalls
+				mu.Unlock()
+				if complete {
+					close(doneCh)
+					return
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c := New(Options{
+		GatewayURL:         srv.URL,
+		DeviceToken:        "tth_conc",
+		DeviceName:         "conc-box",
+		RootDir:            t.TempDir(),
+		MaxConcurrentCalls: maxConc,
+		HeartbeatInterval:  5 * time.Second,
+		HTTPClient:         srv.Client(),
+		Executor:           exec,
+	})
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- c.Run(ctx) }()
+
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatalf("timed out waiting for %d bounded tool calls", totalCalls)
+	}
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("unexpected Run error: %v", err)
+	}
+
+	if gotMax := exec.maxActive.Load(); gotMax > maxConc {
+		t.Fatalf("max concurrent executions %d exceeded semaphore limit %d", gotMax, maxConc)
+	}
+	if gotMax := exec.maxActive.Load(); gotMax == 0 {
+		t.Fatalf("expected executor to run at least once")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for id, res := range results {
+		if !res.OK {
+			t.Fatalf("call %s failed unexpectedly: %+v", id, res)
+		}
 	}
 }

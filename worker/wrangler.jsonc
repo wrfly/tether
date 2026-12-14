@@ -15,9 +15,9 @@
       "head_sampling_rate": 0.1
     }
   },
-  "vars": {
-    "GATEWAY_PUBLIC_URL": "http://127.0.0.1:8787"
-  },
+  // Local dev injects GATEWAY_PUBLIC_URL via `.dev.vars` or `wrangler dev --var`.
+  // In production, either omit GATEWAY_PUBLIC_URL (uses HTTPS request origin) or set
+  // your canonical https:// gateway origin explicitly.
   // Replace placeholder IDs with real Cloudflare resource IDs before remote deploy.
   // Secrets (never put in wrangler.jsonc): GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
   // GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, SESSION_SECRET -> set via `wrangler secret put`.

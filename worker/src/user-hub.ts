@@ -28,8 +28,22 @@ import {
 
 const MAX_AUDIT_ROWS = 1000;
 const MAX_INCOMING_FRAME_BYTES = 2 * 1024 * 1024; // 2 MiB defensive frame cap
+const MAX_MACHINE_NAME_LENGTH = 64;
+const MAX_META_SHORT_LENGTH = 32;
+const MAX_ROOT_DIR_LENGTH = 512;
 
 const utf8Encoder = new TextEncoder();
+
+function sanitizeMeta(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const cleaned = value.replace(/[\x00-\x1f\x7f]/g, "").trim();
+  if (!cleaned) {
+    return undefined;
+  }
+  return cleaned.slice(0, maxLen);
+}
 
 export interface MachineSocketAttachment {
   deviceId: string;
@@ -240,15 +254,19 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       .exec<MachineRow>("SELECT * FROM machines WHERE device_id = ?", deviceId)
       .toArray()[0];
 
-    const resolvedName = existingRow?.name || deviceName;
+    const resolvedName =
+      sanitizeMeta(deviceName, MAX_MACHINE_NAME_LENGTH) ||
+      sanitizeMeta(existingRow?.name, MAX_MACHINE_NAME_LENGTH) ||
+      "machine";
     const attachment: MachineSocketAttachment = {
       deviceId,
       userId,
       name: resolvedName,
-      os: os ?? existingRow?.os ?? undefined,
-      arch: arch ?? existingRow?.arch ?? undefined,
-      rootDir: existingRow?.root_dir ?? undefined,
-      agentVersion: agentVersion ?? existingRow?.agent_version ?? undefined,
+      os: sanitizeMeta(os, MAX_META_SHORT_LENGTH) ?? existingRow?.os ?? undefined,
+      arch: sanitizeMeta(arch, MAX_META_SHORT_LENGTH) ?? existingRow?.arch ?? undefined,
+      rootDir: sanitizeMeta(existingRow?.root_dir, MAX_ROOT_DIR_LENGTH),
+      agentVersion:
+        sanitizeMeta(agentVersion, MAX_META_SHORT_LENGTH) ?? existingRow?.agent_version ?? undefined,
       connectedAt: now,
     };
     server.serializeAttachment(attachment);
@@ -759,18 +777,18 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       .exec<MachineRow>("SELECT * FROM machines WHERE device_id = ?", attachment.deviceId)
       .toArray()[0];
 
+    // Keep the server-authoritative machine name (e.g. after Web console rename) instead of
+    // letting stale Agent local config overwrite it, and cap Agent-supplied metadata lengths.
     const name =
-      typeof frame.name === "string" && frame.name.trim().length > 0
-        ? frame.name.trim()
-        : existing?.name || attachment.name;
-    const os = typeof frame.os === "string" && frame.os ? frame.os : attachment.os;
-    const arch = typeof frame.arch === "string" && frame.arch ? frame.arch : attachment.arch;
-    const rootDir =
-      typeof frame.root_dir === "string" && frame.root_dir ? frame.root_dir : attachment.rootDir;
+      sanitizeMeta(existing?.name, MAX_MACHINE_NAME_LENGTH) ||
+      sanitizeMeta(attachment.name, MAX_MACHINE_NAME_LENGTH) ||
+      sanitizeMeta(frame.name, MAX_MACHINE_NAME_LENGTH) ||
+      "machine";
+    const os = sanitizeMeta(frame.os, MAX_META_SHORT_LENGTH) ?? attachment.os;
+    const arch = sanitizeMeta(frame.arch, MAX_META_SHORT_LENGTH) ?? attachment.arch;
+    const rootDir = sanitizeMeta(frame.root_dir, MAX_ROOT_DIR_LENGTH) ?? attachment.rootDir;
     const agentVersion =
-      typeof frame.agent_version === "string" && frame.agent_version
-        ? frame.agent_version
-        : attachment.agentVersion;
+      sanitizeMeta(frame.agent_version, MAX_META_SHORT_LENGTH) ?? attachment.agentVersion;
 
     const updatedAttachment: MachineSocketAttachment = {
       ...attachment,
@@ -970,27 +988,69 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       .toArray();
 
     if (requestedMachine) {
-      // 1. Exact match by device_id
+      // 1. Exact match by device_id (globally unique primary key)
       const byId = rows.find((r) => r.device_id === requestedMachine);
-      const matchedRow =
-        byId ??
-        // 2. Case-insensitive exact match by name
-        rows.find((r) => r.name.toLowerCase() === requestedMachine.toLowerCase());
+      let matchedRow = byId;
+
+      if (!matchedRow) {
+        // 2. Case-insensitive exact match by name — reject ambiguous duplicate names explicitly
+        const targetLower = requestedMachine.toLowerCase();
+        const nameMatches = rows.filter((r) => r.name.toLowerCase() === targetLower);
+        if (nameMatches.length > 1) {
+          const candidates = nameMatches
+            .map(
+              (r) =>
+                `${r.name} (${r.device_id}, ${liveMap.has(r.device_id) ? "online" : "offline"})`,
+            )
+            .join(", ");
+          return {
+            ok: false,
+            machineName: requestedMachine,
+            error: {
+              code: ERROR_CODES.AMBIGUOUS_MACHINE,
+              message: `Multiple machines match name '${requestedMachine}': ${candidates}. Specify the exact device_id or rename duplicate machines.`,
+            },
+          };
+        }
+        matchedRow = nameMatches[0];
+      }
 
       if (!matchedRow) {
         // Fallback check against live attachments in case row wasn't created yet
-        for (const [deviceId, entry] of liveMap.entries()) {
-          if (
-            deviceId === requestedMachine ||
-            entry.attachment.name.toLowerCase() === requestedMachine.toLowerCase()
-          ) {
-            return {
-              ok: true,
-              ws: entry.ws,
-              deviceId,
-              machineName: entry.attachment.name,
-            };
-          }
+        const liveById = liveMap.get(requestedMachine);
+        if (liveById) {
+          return {
+            ok: true,
+            ws: liveById.ws,
+            deviceId: requestedMachine,
+            machineName: liveById.attachment.name,
+          };
+        }
+        const targetLower = requestedMachine.toLowerCase();
+        const liveByName = Array.from(liveMap.entries()).filter(
+          ([, entry]) => entry.attachment.name.toLowerCase() === targetLower,
+        );
+        if (liveByName.length > 1) {
+          const candidates = liveByName
+            .map(([deviceId, entry]) => `${entry.attachment.name} (${deviceId}, online)`)
+            .join(", ");
+          return {
+            ok: false,
+            machineName: requestedMachine,
+            error: {
+              code: ERROR_CODES.AMBIGUOUS_MACHINE,
+              message: `Multiple machines match name '${requestedMachine}': ${candidates}. Specify the exact device_id or rename duplicate machines.`,
+            },
+          };
+        }
+        if (liveByName.length === 1) {
+          const [deviceId, entry] = liveByName[0];
+          return {
+            ok: true,
+            ws: entry.ws,
+            deviceId,
+            machineName: entry.attachment.name,
+          };
         }
         return {
           ok: false,

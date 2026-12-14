@@ -1,8 +1,10 @@
 package tools
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,10 +15,14 @@ import (
 )
 
 const (
-	defaultReadOffset = 1
-	defaultReadLimit  = 200
-	maxReadLimit      = 2000
-	binarySniffBytes  = 512
+	defaultReadOffset       = 1
+	defaultReadLimit        = 200
+	maxReadLimit            = 2000
+	binarySniffBytes        = 512
+	readStreamBufBytes      = 32 * 1024
+	maxReadLineBytes        = 1 * 1024 * 1024  // 1 MiB max buffered bytes for a single line
+	maxReadScanBytes        = 16 * 1024 * 1024 // 16 MiB max streaming scan budget
+	readOutputEarlyStopSize = protocol.MaxToolOutputBytes + 8192
 )
 
 func (e *LocalExecutor) execRead(ctx context.Context, raw map[string]any) (toolOutput, error) {
@@ -62,7 +68,7 @@ func (e *LocalExecutor) execRead(ctx context.Context, raw map[string]any) (toolO
 		return toolOutput{}, err
 	}
 
-	info, err := os.Stat(resolved)
+	info, err := os.Lstat(resolved)
 	if err != nil {
 		return toolOutput{}, mapOSError(err, args.Path)
 	}
@@ -72,6 +78,12 @@ func (e *LocalExecutor) execRead(ctx context.Context, raw map[string]any) (toolO
 			Message: fmt.Sprintf("path %q is a directory, not a file", args.Path),
 		}
 	}
+	if !info.Mode().IsRegular() {
+		return toolOutput{}, &protocol.ProtocolError{
+			Code:    protocol.ErrInvalidArgument,
+			Message: fmt.Sprintf("path %q is not a regular file", args.Path),
+		}
+	}
 
 	f, err := os.Open(resolved)
 	if err != nil {
@@ -79,7 +91,19 @@ func (e *LocalExecutor) execRead(ctx context.Context, raw map[string]any) (toolO
 	}
 	defer f.Close()
 
-	// Sniff first 512 bytes for binary detection before reading full file.
+	// Re-verify opened descriptor is still a regular file (TOCTOU defense).
+	finfo, err := f.Stat()
+	if err != nil {
+		return toolOutput{}, mapOSError(err, args.Path)
+	}
+	if !finfo.Mode().IsRegular() {
+		return toolOutput{}, &protocol.ProtocolError{
+			Code:    protocol.ErrInvalidArgument,
+			Message: fmt.Sprintf("path %q is not a regular file", args.Path),
+		}
+	}
+
+	// Sniff first 512 bytes for binary detection before streaming content.
 	sniff := make([]byte, binarySniffBytes)
 	n, readErr := io.ReadFull(f, sniff)
 	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
@@ -93,19 +117,8 @@ func (e *LocalExecutor) execRead(ctx context.Context, raw map[string]any) (toolO
 		}
 	}
 
-	rest, err := io.ReadAll(f)
-	if err != nil {
-		return toolOutput{}, mapOSError(err, args.Path)
-	}
-	content := make([]byte, 0, len(sniff)+len(rest))
-	content = append(content, sniff...)
-	content = append(content, rest...)
-
 	relPath := e.guard.RelPath(resolved)
-	lines := splitTextLines(string(content))
-	totalLines := len(lines)
-
-	if totalLines == 0 {
+	if len(sniff) == 0 {
 		header := fmt.Sprintf("# %s (lines 0-0 of 0)", relPath)
 		return toolOutput{
 			text: header,
@@ -119,43 +132,266 @@ func (e *LocalExecutor) execRead(ctx context.Context, raw map[string]any) (toolO
 		}, nil
 	}
 
-	if offset > totalLines {
-		header := fmt.Sprintf("# %s (lines 0-0 of %d; offset %d past EOF)", relPath, totalLines, offset)
+	reader := bufio.NewReaderSize(io.MultiReader(bytes.NewReader(sniff), f), readStreamBufBytes)
+
+	var (
+		linesBuf     strings.Builder
+		lineNum      int
+		startLine    int
+		endLine      int
+		collected    int
+		scannedBytes int64
+		reachedEOF   bool
+		stoppedEarly bool
+	)
+
+	targetEnd := offset + limit - 1
+	maxLineKeep := maxReadLineBytes
+	if maxLineKeep > readOutputEarlyStopSize+1024 {
+		maxLineKeep = readOutputEarlyStopSize + 1024
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return toolOutput{}, err
+		}
+
+		keepLimit := 0
+		if lineNum+1 >= offset {
+			keepLimit = maxLineKeep
+		}
+		remainingBudget := int64(maxReadScanBytes) - scannedBytes
+		if remainingBudget <= 0 {
+			if collected == 0 {
+				return toolOutput{}, &protocol.ProtocolError{
+					Code:    protocol.ErrPayloadTooLarge,
+					Message: fmt.Sprintf("file %q exceeds maximum streaming scan limit (%d bytes) before reaching offset %d", args.Path, maxReadScanBytes, offset),
+				}
+			}
+			stoppedEarly = true
+			break
+		}
+
+		line, nBytes, hitBudget, eof, err := readBoundedLine(ctx, reader, keepLimit, remainingBudget)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return toolOutput{}, err
+			}
+			return toolOutput{}, mapOSError(err, args.Path)
+		}
+		scannedBytes += nBytes
+
+		if nBytes == 0 && eof {
+			reachedEOF = true
+			break
+		}
+
+		lineNum++
+		if lineNum >= offset {
+			if startLine == 0 {
+				startLine = lineNum
+			}
+			endLine = lineNum
+			collected++
+			linesBuf.WriteByte('\n')
+			fmt.Fprintf(&linesBuf, "%d: %s", lineNum, line)
+
+			if linesBuf.Len() >= readOutputEarlyStopSize {
+				if eof {
+					reachedEOF = true
+				} else {
+					stoppedEarly = true
+				}
+				break
+			}
+		}
+
+		if eof {
+			reachedEOF = true
+			break
+		}
+		if hitBudget {
+			if collected == 0 {
+				return toolOutput{}, &protocol.ProtocolError{
+					Code:    protocol.ErrPayloadTooLarge,
+					Message: fmt.Sprintf("file %q exceeds maximum streaming scan limit (%d bytes) before reaching offset %d", args.Path, maxReadScanBytes, offset),
+				}
+			}
+			stoppedEarly = true
+			break
+		}
+		if lineNum >= targetEnd {
+			break
+		}
+	}
+
+	// If we reached EOF before offset, report past-EOF cleanly.
+	if collected == 0 {
+		header := fmt.Sprintf("# %s (lines 0-0 of %d; offset %d past EOF)", relPath, lineNum, offset)
 		return toolOutput{
 			text: header,
 			data: map[string]any{
 				"path":        relPath,
 				"start_line":  0,
 				"end_line":    0,
-				"total_lines": totalLines,
+				"total_lines": lineNum,
 				"truncated":   false,
 			},
 		}, nil
 	}
 
-	startIdx := offset - 1
-	endIdx := startIdx + limit
-	if endIdx > totalLines {
-		endIdx = totalLines
+	// For bounded-size files that weren't stopped early, stream-count remaining lines in O(1) RAM
+	// so callers get exact total_lines in the header.
+	totalLines := lineNum
+	exactTotal := reachedEOF
+	if !reachedEOF && !stoppedEarly && finfo.Size() <= maxReadScanBytes {
+		remLines, countEOF, countErr := countRemainingLines(ctx, reader, int64(maxReadScanBytes)-scannedBytes)
+		if countErr != nil {
+			if errors.Is(countErr, context.Canceled) || errors.Is(countErr, context.DeadlineExceeded) {
+				return toolOutput{}, countErr
+			}
+			return toolOutput{}, mapOSError(countErr, args.Path)
+		}
+		totalLines += remLines
+		exactTotal = countEOF
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "# %s (lines %d-%d of %d)", relPath, offset, endIdx, totalLines)
-	for i := startIdx; i < endIdx; i++ {
-		b.WriteByte('\n')
-		fmt.Fprintf(&b, "%d: %s", i+1, lines[i])
+	data := map[string]any{
+		"path":       relPath,
+		"start_line": startLine,
+		"end_line":   endLine,
+		"truncated":  false,
 	}
+	if exactTotal {
+		fmt.Fprintf(&b, "# %s (lines %d-%d of %d)", relPath, startLine, endLine, totalLines)
+		data["total_lines"] = totalLines
+	} else {
+		fmt.Fprintf(&b, "# %s (lines %d-%d; more lines follow)", relPath, startLine, endLine)
+		data["more_lines"] = true
+	}
+	b.WriteString(linesBuf.String())
 
 	return toolOutput{
 		text: b.String(),
-		data: map[string]any{
-			"path":        relPath,
-			"start_line":  offset,
-			"end_line":    endIdx,
-			"total_lines": totalLines,
-			"truncated":   false,
-		},
+		data: data,
 	}, nil
+}
+
+// readBoundedLine reads a single '\n'-terminated (or EOF-terminated) line from r
+// using ReadSlice so memory usage is strictly bounded to maxKeep bytes regardless
+// of line length. When maxDrain > 0, scanning stops once maxDrain bytes have been
+// consumed from r (setting hitBudget=true).
+func readBoundedLine(
+	ctx context.Context,
+	r *bufio.Reader,
+	maxKeep int,
+	maxDrain int64,
+) (line string, bytesRead int64, hitBudget bool, reachedEOF bool, err error) {
+	var kept []byte
+	truncated := false
+
+	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", bytesRead, false, false, ctxErr
+		}
+		frag, sliceErr := r.ReadSlice('\n')
+		if len(frag) > 0 {
+			bytesRead += int64(len(frag))
+			if maxKeep > 0 && len(kept) < maxKeep {
+				rem := maxKeep - len(kept)
+				if len(frag) <= rem {
+					kept = append(kept, frag...)
+				} else {
+					kept = append(kept, frag[:rem]...)
+					truncated = true
+				}
+			} else if maxKeep > 0 {
+				truncated = true
+			}
+		}
+
+		if sliceErr == nil {
+			break
+		}
+		if errors.Is(sliceErr, bufio.ErrBufferFull) {
+			if maxDrain > 0 && bytesRead >= maxDrain {
+				hitBudget = true
+				break
+			}
+			continue
+		}
+		if errors.Is(sliceErr, io.EOF) {
+			reachedEOF = true
+			break
+		}
+		return "", bytesRead, false, false, sliceErr
+	}
+
+	if bytesRead == 0 {
+		return "", 0, false, reachedEOF, nil
+	}
+
+	if len(kept) > 0 {
+		if truncated {
+			kept = trimIncompleteTrailingUTF8(kept)
+		} else {
+			if len(kept) > 0 && kept[len(kept)-1] == '\n' {
+				kept = kept[:len(kept)-1]
+			}
+			if len(kept) > 0 && kept[len(kept)-1] == '\r' {
+				kept = kept[:len(kept)-1]
+			}
+		}
+	}
+	return string(kept), bytesRead, hitBudget, reachedEOF, nil
+}
+
+func trimIncompleteTrailingUTF8(data []byte) []byte {
+	for trim := 1; trim <= 3 && len(data) > 0; trim++ {
+		idx := len(data) - trim
+		if utf8.RuneStart(data[idx]) {
+			if !utf8.FullRune(data[idx:]) {
+				data = data[:idx]
+			}
+			break
+		}
+	}
+	return data
+}
+
+// countRemainingLines counts remaining lines from r in O(1) memory up to maxBytes.
+func countRemainingLines(ctx context.Context, r io.Reader, maxBytes int64) (lines int, reachedEOF bool, err error) {
+	buf := make([]byte, readStreamBufBytes)
+	var totalRead int64
+	var lastByte byte
+	hasData := false
+
+	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return lines, false, ctxErr
+		}
+		n, readErr := r.Read(buf)
+		if n > 0 {
+			hasData = true
+			chunk := buf[:n]
+			totalRead += int64(n)
+			lines += bytes.Count(chunk, []byte{'\n'})
+			lastByte = chunk[n-1]
+			if maxBytes > 0 && totalRead > maxBytes {
+				return lines, false, nil
+			}
+		}
+		if readErr == io.EOF {
+			if hasData && lastByte != '\n' {
+				lines++
+			}
+			return lines, true, nil
+		}
+		if readErr != nil {
+			return lines, false, readErr
+		}
+	}
 }
 
 // isBinaryData detects binary payloads by checking for NUL bytes or a high ratio
@@ -172,16 +408,7 @@ func isBinaryData(sample []byte, truncatedPrefix bool) bool {
 
 	data := sample
 	if truncatedPrefix {
-		// Strip up to 3 trailing bytes if they are the start of an incomplete UTF-8 rune.
-		for trim := 1; trim <= 3 && len(data) > 0; trim++ {
-			idx := len(data) - trim
-			if utf8.RuneStart(data[idx]) {
-				if !utf8.FullRune(data[idx:]) {
-					data = data[:idx]
-				}
-				break
-			}
-		}
+		data = trimIncompleteTrailingUTF8(data)
 	}
 	if len(data) == 0 {
 		return false
@@ -200,8 +427,15 @@ func isBinaryData(sample []byte, truncatedPrefix bool) bool {
 	return badBytes*100 > len(data)*30
 }
 
-// isBinaryFile opens path and sniffs up to 512 bytes for binary content.
+// isBinaryFile verifies path is a regular file and sniffs up to 512 bytes for binary content.
 func isBinaryFile(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("path %q is not a regular file", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return false, err

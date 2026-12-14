@@ -20,6 +20,7 @@ const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set([
 ]);
 const DEFAULT_MCP_PROTOCOL_VERSION = "2025-03-26";
 const MAX_MCP_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB (accommodates 1 MiB write.content + JSON overhead)
+export const MAX_MCP_BATCH_SIZE = 20;
 
 const utf8Encoder = new TextEncoder();
 
@@ -286,6 +287,33 @@ async function handleSingleRpcMessage(
   }
 }
 
+function extractRpcId(raw: unknown): string | number | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const id = (raw as { id?: unknown }).id;
+  if (typeof id === "string" || typeof id === "number") {
+    return id;
+  }
+  return null;
+}
+
+async function safeHandleSingleRpcMessage(
+  raw: unknown,
+  userId: string,
+  env: TetherEnv,
+): Promise<JsonRpcResponse | null> {
+  try {
+    return await handleSingleRpcMessage(raw, userId, env);
+  } catch (err) {
+    logEvent("error", "mcp_handler_error", {
+      user_id: userId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return rpcError(extractRpcId(raw), -32603, "Internal server error");
+  }
+}
+
 /**
  * Authenticated `/mcp` Streamable HTTP handler mounted behind `OAuthProvider`.
  *
@@ -354,17 +382,37 @@ export const mcpApiHandler: ExportedHandler<TetherEnv> & {
           status: 400,
         });
       }
-      const responses = (
-        await Promise.all(body.map((item) => handleSingleRpcMessage(item, userId, env)))
-      ).filter((r): r is JsonRpcResponse => r !== null);
-
-      if (responses.length === 0) {
-        return new Response(null, { status: 202 });
+      if (body.length > MAX_MCP_BATCH_SIZE) {
+        return Response.json(
+          rpcError(
+            null,
+            -32600,
+            `Invalid Request: batch size ${body.length} exceeds maximum of ${MAX_MCP_BATCH_SIZE}`,
+          ),
+          { status: 400 },
+        );
       }
-      return Response.json(responses, {
-        status: 200,
-        headers: { "Cache-Control": "no-store" },
-      });
+      try {
+        const responses = (
+          await Promise.all(body.map((item) => safeHandleSingleRpcMessage(item, userId, env)))
+        ).filter((r): r is JsonRpcResponse => r !== null);
+
+        if (responses.length === 0) {
+          return new Response(null, { status: 202 });
+        }
+        return Response.json(responses, {
+          status: 200,
+          headers: { "Cache-Control": "no-store" },
+        });
+      } catch (err) {
+        logEvent("error", "mcp_batch_handler_error", {
+          user_id: userId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return Response.json(rpcError(null, -32603, "Internal server error"), {
+          status: 500,
+        });
+      }
     }
 
     try {

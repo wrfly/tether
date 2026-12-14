@@ -24,10 +24,20 @@ import (
 // Version is overridden at release build time via -ldflags "-X main.Version=...".
 var Version = "0.1.0-dev"
 
+func exitCodeForError(err error) int {
+	if err == nil {
+		return 0
+	}
+	if client.IsFatal(err) {
+		return service.FatalExitCode
+	}
+	return 1
+}
+
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintf(os.Stderr, "tether: %v\n", err)
-		os.Exit(1)
+		os.Exit(exitCodeForError(err))
 	}
 }
 

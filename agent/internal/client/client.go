@@ -25,13 +25,14 @@ import (
 )
 
 const (
-	defaultReadLimit        = 2 * 1024 * 1024 // 2 MiB (above 1 MiB write payload + JSON overhead)
-	defaultHandshakeTimeout = 15 * time.Second
-	defaultWriteTimeout     = 15 * time.Second
-	defaultPingTimeout      = 10 * time.Second
-	defaultInitialBackoff   = 1 * time.Second
-	defaultMaxBackoff       = 60 * time.Second
-	maxConsecutiveMissed    = 2
+	defaultReadLimit          = 2 * 1024 * 1024 // 2 MiB (above 1 MiB write payload + JSON overhead)
+	defaultHandshakeTimeout   = 15 * time.Second
+	defaultWriteTimeout       = 15 * time.Second
+	defaultPingTimeout        = 10 * time.Second
+	defaultInitialBackoff     = 1 * time.Second
+	defaultMaxBackoff         = 60 * time.Second
+	maxConsecutiveMissed      = 2
+	defaultMaxConcurrentCalls = 16
 )
 
 var (
@@ -53,6 +54,22 @@ type fatalError struct {
 func (f *fatalError) Error() string { return f.err.Error() }
 func (f *fatalError) Unwrap() error { return f.err }
 
+// IsFatal reports whether err represents an unrecoverable auth/revocation/protocol/session error
+// (HTTP 401, close 4001/4002/4003, or gateway fatal error frame) that must not be restarted.
+func IsFatal(err error) bool {
+	if err == nil {
+		return false
+	}
+	var fe *fatalError
+	if errors.As(err, &fe) {
+		return true
+	}
+	return errors.Is(err, ErrUnauthorized) ||
+		errors.Is(err, ErrDeviceRevoked) ||
+		errors.Is(err, ErrSessionSuperseded) ||
+		errors.Is(err, ErrProtocolFatal)
+}
+
 // Shutdowner is optionally implemented by an Executor to clean up background jobs on exit.
 type Shutdowner interface {
 	Shutdown()
@@ -69,9 +86,10 @@ type Options struct {
 	HeartbeatInterval time.Duration
 	PingTimeout       time.Duration
 	HandshakeTimeout  time.Duration
-	InitialBackoff    time.Duration
-	MaxBackoff        time.Duration
-	HTTPClient        *http.Client
+	InitialBackoff     time.Duration
+	MaxBackoff         time.Duration
+	MaxConcurrentCalls int
+	HTTPClient         *http.Client
 	Logger            *slog.Logger
 	Executor          tools.Executor
 	// OnConnected is an optional test/observability hook invoked after hello_ack.
@@ -103,6 +121,9 @@ func New(opts Options) *Client {
 	if opts.MaxBackoff <= 0 {
 		opts.MaxBackoff = defaultMaxBackoff
 	}
+	if opts.MaxConcurrentCalls <= 0 {
+		opts.MaxConcurrentCalls = defaultMaxConcurrentCalls
+	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -114,7 +135,15 @@ func New(opts Options) *Client {
 	}
 }
 
+func isLoopbackHost(hostname string) bool {
+	h := strings.ToLower(strings.TrimSpace(hostname))
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
 // BuildConnectURL transforms the Gateway HTTP(S) or WS(S) base URL into the /agent/connect WebSocket URL.
+// Plaintext http:// and ws:// are strictly restricted to loopback hosts (localhost, 127.0.0.1, [::1])
+// to prevent leaking long-lived device tokens over unencrypted networks.
 func BuildConnectURL(gatewayURL string) (string, error) {
 	trimmed := strings.TrimSpace(gatewayURL)
 	if trimmed == "" {
@@ -124,18 +153,22 @@ func BuildConnectURL(gatewayURL string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("parse gateway URL %q: %w", gatewayURL, err)
 	}
-	switch strings.ToLower(u.Scheme) {
-	case "https":
-		u.Scheme = "wss"
-	case "http":
-		u.Scheme = "ws"
-	case "wss", "ws":
-		u.Scheme = strings.ToLower(u.Scheme)
-	default:
-		return "", fmt.Errorf("unsupported gateway URL scheme %q", u.Scheme)
-	}
 	if u.Host == "" {
 		return "", fmt.Errorf("gateway URL %q missing host", gatewayURL)
+	}
+	origScheme := strings.ToLower(u.Scheme)
+	switch origScheme {
+	case "https":
+		u.Scheme = "wss"
+	case "wss":
+		u.Scheme = "wss"
+	case "http", "ws":
+		if !isLoopbackHost(u.Hostname()) {
+			return "", fmt.Errorf("refusing insecure plaintext %s:// connection to non-loopback host %q; use https:// or wss://", origScheme, u.Hostname())
+		}
+		u.Scheme = "ws"
+	default:
+		return "", fmt.Errorf("unsupported gateway URL scheme %q", u.Scheme)
 	}
 	p := strings.TrimRight(u.Path, "/")
 	if !strings.HasSuffix(p, "/agent/connect") {
@@ -184,7 +217,7 @@ func (c *Client) Run(ctx context.Context) error {
 		var fe *fatalError
 		if errors.As(sessionErr, &fe) {
 			c.logger.Error("stopping agent reconnect due to fatal condition", "err", fe.err)
-			return fe.err
+			return fe
 		}
 
 		if connected {
@@ -239,11 +272,17 @@ func (c *Client) runSession(ctx context.Context, wsURL string) (connected bool, 
 	}
 	conn.SetReadLimit(defaultReadLimit)
 
+	maxInFlight := c.opts.MaxConcurrentCalls * 4
+	if maxInFlight < 64 {
+		maxInFlight = 64
+	}
 	sess := &session{
-		client:   c,
-		conn:     conn,
-		inFlight: make(map[string]context.CancelFunc),
-		activity: make(chan struct{}, 1),
+		client:      c,
+		conn:        conn,
+		inFlight:    make(map[string]context.CancelFunc),
+		sem:         make(chan struct{}, c.opts.MaxConcurrentCalls),
+		maxInFlight: maxInFlight,
+		activity:    make(chan struct{}, 1),
 	}
 
 	defer func() {
@@ -327,9 +366,11 @@ type session struct {
 
 	writeMu sync.Mutex
 
-	inFlightMu sync.Mutex
-	inFlight   map[string]context.CancelFunc
-	wg         sync.WaitGroup
+	inFlightMu  sync.Mutex
+	inFlight    map[string]context.CancelFunc
+	sem         chan struct{}
+	maxInFlight int
+	wg          sync.WaitGroup
 
 	activity chan struct{}
 }
@@ -526,6 +567,24 @@ func (s *session) dispatchToolCall(sessionCtx context.Context, call protocol.Too
 	s.inFlightMu.Lock()
 	if prev, exists := s.inFlight[call.CallID]; exists {
 		prev()
+	} else if len(s.inFlight) >= s.maxInFlight {
+		s.inFlightMu.Unlock()
+		cancel()
+		res := protocol.ToolResultFrame{
+			Type:   protocol.FrameTypeToolResult,
+			CallID: call.CallID,
+			OK:     false,
+			Error: &protocol.ProtocolError{
+				Code:    protocol.ErrInternalError,
+				Message: fmt.Sprintf("agent busy: too many concurrent tool calls (limit %d)", s.maxInFlight),
+			},
+		}
+		if sessionCtx.Err() == nil {
+			if err := s.writeJSON(sessionCtx, res); err != nil && sessionCtx.Err() == nil {
+				s.client.logger.Warn("failed to send busy tool_result", "call_id", call.CallID, "err", err)
+			}
+		}
+		return
 	}
 	s.inFlight[call.CallID] = cancel
 	s.inFlightMu.Unlock()
@@ -539,6 +598,35 @@ func (s *session) dispatchToolCall(sessionCtx context.Context, call protocol.Too
 			s.inFlightMu.Unlock()
 			cancel()
 		}()
+
+		// Bound concurrent tool execution via semaphore without blocking readLoop.
+		select {
+		case s.sem <- struct{}{}:
+			defer func() { <-s.sem }()
+		case <-callCtx.Done():
+			if sessionCtx.Err() != nil {
+				return
+			}
+			code := protocol.ErrToolCancelled
+			msg := "tool call cancelled while waiting for concurrency slot"
+			if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+				code = protocol.ErrToolTimeout
+				msg = "tool call timed out waiting for concurrency slot"
+			}
+			res := protocol.ToolResultFrame{
+				Type:   protocol.FrameTypeToolResult,
+				CallID: call.CallID,
+				OK:     false,
+				Error: &protocol.ProtocolError{
+					Code:    code,
+					Message: msg,
+				},
+			}
+			if err := s.writeJSON(sessionCtx, res); err != nil && sessionCtx.Err() == nil {
+				s.client.logger.Warn("failed to send cancelled tool_result", "call_id", call.CallID, "err", err)
+			}
+			return
+		}
 
 		var res protocol.ToolResultFrame
 		func() {

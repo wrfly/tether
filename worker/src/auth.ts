@@ -8,6 +8,7 @@ import {
   buildCsrfCookie,
   buildSessionCookie,
   CSRF_COOKIE_NAME,
+  generateCsrfToken,
   getAuthenticatedSession,
   OAUTH_TXN_COOKIE_NAME,
   parseCookies,
@@ -91,7 +92,7 @@ async function createSessionHeaders(
     exp: nowSec + SESSION_TTL_SECONDS,
   };
   const sessionToken = await signSessionToken(payload, secret);
-  const csrfToken = randomHex(24);
+  const csrfToken = generateCsrfToken();
   const headers = new Headers();
   headers.append("Set-Cookie", buildSessionCookie(sessionToken, request, env));
   headers.append("Set-Cookie", buildCsrfCookie(csrfToken, request, env));
@@ -187,7 +188,7 @@ export async function handleAuthorizeGet(
 
   const consentDesc = await oauthProvider.describeConsent(authRequest);
   const txnId = randomHex(32);
-  const csrfToken = randomHex(24);
+  const csrfToken = generateCsrfToken();
   const storedTxn: StoredOAuthTransaction = {
     authRequest,
     csrfToken,

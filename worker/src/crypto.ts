@@ -11,6 +11,16 @@ export const CSRF_COOKIE_NAME = "tether_csrf";
 export const OAUTH_TXN_COOKIE_NAME = "tether_oauth_txn";
 export const UPSTREAM_STATE_COOKIE_NAME = "tether_upstream_state";
 
+const CSRF_TOKEN_PATTERN = /^[0-9a-f]{64}$/;
+
+export function generateCsrfToken(): string {
+  return randomHex(32);
+}
+
+export function isValidCsrfToken(token: string | null | undefined): token is string {
+  return typeof token === "string" && CSRF_TOKEN_PATTERN.test(token);
+}
+
 export const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
 const DEV_FALLBACK_SESSION_SECRET =
   "tether-local-dev-only-session-secret-0123456789abcdef";
@@ -232,7 +242,11 @@ export function parseCookies(request: Request): Record<string, string> {
     const name = part.slice(0, eq).trim();
     const val = part.slice(eq + 1).trim();
     if (name) {
-      out[name] = decodeURIComponent(val);
+      try {
+        out[name] = decodeURIComponent(val);
+      } catch {
+        out[name] = val;
+      }
     }
   }
   return out;
@@ -341,7 +355,7 @@ export async function verifyCsrf(
   }
   const cookies = parseCookies(request);
   const cookieToken = cookies[CSRF_COOKIE_NAME];
-  if (!cookieToken || !submittedToken) {
+  if (!isValidCsrfToken(cookieToken) || !isValidCsrfToken(submittedToken)) {
     return false;
   }
   return timingSafeEqualStrings(cookieToken, submittedToken);

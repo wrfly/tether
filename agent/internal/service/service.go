@@ -18,6 +18,9 @@ import (
 const (
 	LaunchdLabel       = "io.tether.agent"
 	SystemdServiceName = "tether.service"
+	// FatalExitCode (EX_CONFIG) signals an unrecoverable auth/revocation/superseded/protocol
+	// termination so service managers do not enter a restart/supersede loop.
+	FatalExitCode = 78
 )
 
 // Spec defines the parameters embedded in a launchd plist or systemd unit.
@@ -287,7 +290,8 @@ func RenderSystemdUnit(spec Spec) (string, error) {
 		fmt.Fprintf(&b, "WorkingDirectory=%s\n", escapeSystemdValue(spec.Dir))
 	}
 	b.WriteString("Restart=on-failure\n")
-	b.WriteString("RestartSec=5\n\n")
+	b.WriteString("RestartSec=5\n")
+	fmt.Fprintf(&b, "RestartPreventExitStatus=%d\n\n", FatalExitCode)
 	b.WriteString("[Install]\n")
 	b.WriteString("WantedBy=default.target\n")
 	return b.String(), nil
@@ -319,10 +323,13 @@ func RenderLaunchdPlist(spec Spec) (string, error) {
 	}
 	b.WriteString("  <key>RunAtLoad</key>\n")
 	b.WriteString("  <true/>\n")
+	// Use KeepAlive.Crashed instead of SuccessfulExit=false: `tether up` handles all transient
+	// network reconnects internally, and macOS launchd has no RestartPreventExitStatus equivalent.
+	// Crashed=true restarts on abnormal signals/crashes while preventing infinite 401/4001/4002 loops.
 	b.WriteString("  <key>KeepAlive</key>\n")
 	b.WriteString("  <dict>\n")
-	b.WriteString("    <key>SuccessfulExit</key>\n")
-	b.WriteString("    <false/>\n")
+	b.WriteString("    <key>Crashed</key>\n")
+	b.WriteString("    <true/>\n")
 	b.WriteString("  </dict>\n")
 	if logDir := strings.TrimSpace(spec.LogDir); logDir != "" {
 		b.WriteString("  <key>StandardOutPath</key>\n")

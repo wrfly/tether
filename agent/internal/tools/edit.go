@@ -3,11 +3,14 @@ package tools
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
 	"github.com/wrfly/tether/agent/internal/protocol"
 )
+
+const maxEditFileBytes int64 = 16 * 1024 * 1024 // 16 MiB safety cap for in-memory edit
 
 func (e *LocalExecutor) execEdit(ctx context.Context, raw map[string]any) (toolOutput, error) {
 	if err := ctx.Err(); err != nil {
@@ -47,7 +50,7 @@ func (e *LocalExecutor) execEdit(ctx context.Context, raw map[string]any) (toolO
 	if err != nil {
 		return toolOutput{}, err
 	}
-	info, err := os.Stat(resolved)
+	info, err := os.Lstat(resolved)
 	if err != nil {
 		return toolOutput{}, mapOSError(err, args.Path)
 	}
@@ -57,10 +60,51 @@ func (e *LocalExecutor) execEdit(ctx context.Context, raw map[string]any) (toolO
 			Message: fmt.Sprintf("path %q is a directory, not a file", args.Path),
 		}
 	}
+	if !info.Mode().IsRegular() {
+		return toolOutput{}, &protocol.ProtocolError{
+			Code:    protocol.ErrInvalidArgument,
+			Message: fmt.Sprintf("path %q is not a regular file", args.Path),
+		}
+	}
+	if info.Size() > maxEditFileBytes {
+		return toolOutput{}, &protocol.ProtocolError{
+			Code:    protocol.ErrPayloadTooLarge,
+			Message: fmt.Sprintf("file %q size %d exceeds maximum edit limit %d bytes", args.Path, info.Size(), maxEditFileBytes),
+		}
+	}
 
-	rawBytes, err := os.ReadFile(resolved)
+	f, err := os.Open(resolved)
 	if err != nil {
 		return toolOutput{}, mapOSError(err, args.Path)
+	}
+	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return toolOutput{}, mapOSError(err, args.Path)
+	}
+	if !finfo.Mode().IsRegular() {
+		return toolOutput{}, &protocol.ProtocolError{
+			Code:    protocol.ErrInvalidArgument,
+			Message: fmt.Sprintf("path %q is not a regular file", args.Path),
+		}
+	}
+	if finfo.Size() > maxEditFileBytes {
+		return toolOutput{}, &protocol.ProtocolError{
+			Code:    protocol.ErrPayloadTooLarge,
+			Message: fmt.Sprintf("file %q size %d exceeds maximum edit limit %d bytes", args.Path, finfo.Size(), maxEditFileBytes),
+		}
+	}
+
+	rawBytes, err := io.ReadAll(io.LimitReader(f, maxEditFileBytes+1))
+	if err != nil {
+		return toolOutput{}, mapOSError(err, args.Path)
+	}
+	if int64(len(rawBytes)) > maxEditFileBytes {
+		return toolOutput{}, &protocol.ProtocolError{
+			Code:    protocol.ErrPayloadTooLarge,
+			Message: fmt.Sprintf("file %q exceeds maximum edit limit %d bytes", args.Path, maxEditFileBytes),
+		}
 	}
 	sniffLen := len(rawBytes)
 	truncatedPrefix := false

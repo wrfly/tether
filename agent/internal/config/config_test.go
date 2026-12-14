@@ -213,3 +213,90 @@ func TestDeviceLoginErrorModes(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeGatewayURLTransportSecurity(t *testing.T) {
+	allowed := map[string]string{
+		"https://tether.example.com":  "https://tether.example.com",
+		"https://tether.example.com/": "https://tether.example.com",
+		"http://localhost:8787":       "http://localhost:8787",
+		"http://127.0.0.1:8787/":      "http://127.0.0.1:8787",
+		"http://[::1]:8787":           "http://[::1]:8787",
+	}
+	for raw, want := range allowed {
+		got, err := NormalizeGatewayURL(raw)
+		if err != nil {
+			t.Fatalf("NormalizeGatewayURL(%q) unexpected error: %v", raw, err)
+		}
+		if got != want {
+			t.Fatalf("NormalizeGatewayURL(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	rejected := []string{
+		"http://tether.example.com",
+		"http://10.0.0.5:8787",
+		"http://192.168.1.10:8787",
+		"http://127.0.0.2:8787",
+		"ws://tether.example.com",
+	}
+	for _, raw := range rejected {
+		if got, err := NormalizeGatewayURL(raw); err == nil {
+			t.Fatalf("expected NormalizeGatewayURL(%q) to reject non-loopback plaintext URL, got %q", raw, got)
+		}
+	}
+}
+
+func TestDeviceLoginRejectsProtocolDowngrade(t *testing.T) {
+	tests := []struct {
+		name              string
+		returnedGateway   string
+		wantErrorContains string
+	}{
+		{
+			name:              "downgrade_https_to_loopback_http",
+			returnedGateway:   "http://127.0.0.1:8787",
+			wantErrorContains: "downgrade",
+		},
+		{
+			name:              "downgrade_https_to_remote_http",
+			returnedGateway:   "http://evil.example.com",
+			wantErrorContains: "non-loopback",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/device/code" {
+					_ = json.NewEncoder(w).Encode(protocol.DeviceCodeResponse{
+						DeviceCode:              "code-tls",
+						UserCode:                "ABCD-EFGH",
+						VerificationURIComplete: "https://127.0.0.1/device?code=ABCD-EFGH",
+						ExpiresIn:               60,
+						Interval:                1,
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(protocol.DeviceTokenResponse{
+					DeviceID:    "dev-1",
+					DeviceName:  "box",
+					DeviceToken: "tth_0123456789abcdef",
+					GatewayURL:  tc.returnedGateway,
+				})
+			}))
+			defer srv.Close()
+
+			var out bytes.Buffer
+			_, err := DeviceLogin(context.Background(), LoginOptions{
+				GatewayURL: srv.URL,
+				DeviceName: "box",
+				HTTPClient: srv.Client(),
+				Output:     &out,
+				Sleep:      func(context.Context, time.Duration) error { return nil },
+			})
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), tc.wantErrorContains) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErrorContains, err)
+			}
+		})
+	}
+}

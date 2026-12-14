@@ -37,7 +37,15 @@ type LoginOptions struct {
 	Now func() time.Time
 }
 
+// IsLoopbackHost reports whether hostname is a local loopback address (localhost, 127.0.0.1, ::1).
+func IsLoopbackHost(hostname string) bool {
+	h := strings.ToLower(strings.TrimSpace(hostname))
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
 // NormalizeGatewayURL validates and normalizes a Gateway HTTP(S) base URL.
+// Plaintext http:// is strictly restricted to loopback hosts (localhost, 127.0.0.1, [::1]).
 func NormalizeGatewayURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -47,12 +55,19 @@ func NormalizeGatewayURL(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid gateway URL %q: %w", raw, err)
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return "", fmt.Errorf("gateway URL %q must use http:// or https://", raw)
-	}
 	if u.Host == "" {
 		return "", fmt.Errorf("gateway URL %q missing host", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+		// Always allowed.
+	case "http":
+		if !IsLoopbackHost(u.Hostname()) {
+			return "", fmt.Errorf("refusing insecure plaintext http:// gateway URL %q for non-loopback host %q; use https://", raw, u.Hostname())
+		}
+	default:
+		return "", fmt.Errorf("gateway URL %q must use https:// (or http:// for loopback only)", raw)
 	}
 	u.Scheme = scheme
 	u.Path = strings.TrimRight(u.Path, "/")
@@ -154,9 +169,16 @@ func DeviceLogin(ctx context.Context, opts LoginOptions) (*Config, error) {
 		if tokenResp != nil {
 			resolvedGateway := baseURL
 			if strings.TrimSpace(tokenResp.GatewayURL) != "" {
-				if norm, normErr := NormalizeGatewayURL(tokenResp.GatewayURL); normErr == nil {
-					resolvedGateway = norm
+				norm, normErr := NormalizeGatewayURL(tokenResp.GatewayURL)
+				if normErr != nil {
+					return nil, fmt.Errorf("gateway returned invalid gateway_url %q: %w", tokenResp.GatewayURL, normErr)
 				}
+				baseParsed, _ := url.Parse(baseURL)
+				normParsed, _ := url.Parse(norm)
+				if baseParsed != nil && normParsed != nil && baseParsed.Scheme == "https" && normParsed.Scheme != "https" {
+					return nil, fmt.Errorf("refusing gateway_url protocol downgrade from %s to %s", baseURL, norm)
+				}
+				resolvedGateway = norm
 			}
 			resolvedName := strings.TrimSpace(tokenResp.DeviceName)
 			if resolvedName == "" {

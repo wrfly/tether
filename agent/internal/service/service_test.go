@@ -29,6 +29,7 @@ func TestRenderSystemdUnitAndEscaping(t *testing.T) {
 		`ExecStart="/opt/my apps/tether" "up" "--dir" "/home/alice/my \"work\" %%dir" "--name" "dev$$box" "--gateway" "https://tether.example.com" "--config" "/home/alice/.config/tether/custom.json"`,
 		`WorkingDirectory=/home/alice/my "work" %%dir`,
 		"Restart=on-failure",
+		"RestartPreventExitStatus=78",
 		"WantedBy=default.target",
 	}
 	for _, want := range wantSubstrings {
@@ -79,6 +80,10 @@ func TestRenderLaunchdPlistAndXMLEscaping(t *testing.T) {
 	}
 	if !strings.Contains(plist, `agent.out.log`) || !strings.Contains(plist, `agent.err.log`) {
 		t.Fatalf("missing log paths in plist:\n%s", plist)
+	}
+	// [M4] launchd KeepAlive must use Crashed=true (not SuccessfulExit=false) to prevent 401/4001/4002 loops.
+	if !strings.Contains(plist, `<key>Crashed</key>`) || strings.Contains(plist, `<key>SuccessfulExit</key>`) {
+		t.Fatalf("expected KeepAlive.Crashed=true without SuccessfulExit in plist:\n%s", plist)
 	}
 }
 

@@ -22,9 +22,77 @@ export function htmlResponse(
   headers.set("Referrer-Policy", "no-referrer");
   headers.set(
     "Content-Security-Policy",
-    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
   );
   return new Response(html, { status, headers });
+}
+
+export const DASHBOARD_SCRIPT = `(() => {
+  function getCsrfToken() {
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    return meta ? meta.getAttribute('content') || '' : '';
+  }
+
+  async function setDefault(id) {
+    const res = await fetch('/api/devices/' + encodeURIComponent(id), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken() },
+      body: JSON.stringify({ is_default: true })
+    });
+    if (res.ok) location.reload();
+    else alert('Failed to set default device');
+  }
+
+  async function renameDevice(id, current) {
+    const name = prompt('New machine name:', current);
+    if (!name || !name.trim() || name.trim() === current) return;
+    const res = await fetch('/api/devices/' + encodeURIComponent(id), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken() },
+      body: JSON.stringify({ name: name.trim() })
+    });
+    if (res.ok) location.reload();
+    else alert('Failed to rename device');
+  }
+
+  async function revokeDevice(id, name) {
+    if (!confirm('Revoke machine "' + name + '"? Active connections will be disconnected immediately.')) return;
+    const res = await fetch('/api/devices/' + encodeURIComponent(id), {
+      method: 'DELETE',
+      headers: { 'X-CSRF-Token': getCsrfToken() }
+    });
+    if (res.ok) location.reload();
+    else alert('Failed to revoke device');
+  }
+
+  document.addEventListener('click', (event) => {
+    const target = event.target instanceof Element ? event.target.closest('button[data-action]') : null;
+    if (!target) return;
+    const action = target.getAttribute('data-action');
+    const id = target.getAttribute('data-device-id') || '';
+    const name = target.getAttribute('data-device-name') || '';
+    if (!id) return;
+    if (action === 'set-default') {
+      void setDefault(id);
+    } else if (action === 'rename') {
+      void renameDevice(id, name);
+    } else if (action === 'revoke') {
+      void revokeDevice(id, name);
+    }
+  });
+})();
+`;
+
+export function dashboardScriptResponse(): Response {
+  return new Response(DASHBOARD_SCRIPT, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/javascript; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
 }
 
 const BASE_CSS = `
@@ -141,12 +209,12 @@ th { color: var(--muted); font-weight: 500; font-size: 0.8rem; text-transform: u
 .muted { color: var(--muted); font-size: 0.85rem; }
 `;
 
-function layout(title: string, body: string): string {
+function layout(title: string, body: string, extraHead = ""): string {
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />${extraHead ? `\n  ${extraHead}` : ""}
   <title>${escapeHtml(title)} — Tether</title>
   <style>${BASE_CSS}</style>
 </head>
@@ -380,11 +448,11 @@ export function renderDashboardPage(options: {
                 <div class="row">
                   ${
                     !d.is_default
-                      ? `<button class="btn btn-sm" onclick="setDefault('${escapeHtml(d.device_id)}')">Set Default</button>`
+                      ? `<button type="button" class="btn btn-sm" data-action="set-default" data-device-id="${escapeHtml(d.device_id)}">Set Default</button>`
                       : ""
                   }
-                  <button class="btn btn-sm" onclick="renameDevice('${escapeHtml(d.device_id)}', '${escapeHtml(d.name)}')">Rename</button>
-                  <button class="btn btn-sm btn-danger" onclick="revokeDevice('${escapeHtml(d.device_id)}', '${escapeHtml(d.name)}')">Revoke</button>
+                  <button type="button" class="btn btn-sm" data-action="rename" data-device-id="${escapeHtml(d.device_id)}" data-device-name="${escapeHtml(d.name)}">Rename</button>
+                  <button type="button" class="btn btn-sm btn-danger" data-action="revoke" data-device-id="${escapeHtml(d.device_id)}" data-device-name="${escapeHtml(d.name)}">Revoke</button>
                 </div>
               </td>
             </tr>`;
@@ -459,37 +527,7 @@ export function renderDashboardPage(options: {
         </table>
       </div>
     </div>
-    <script>
-      const CSRF = ${JSON.stringify(options.csrfToken)};
-      async function setDefault(id) {
-        const res = await fetch('/api/devices/' + encodeURIComponent(id), {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': CSRF },
-          body: JSON.stringify({ is_default: true })
-        });
-        if (res.ok) location.reload();
-        else alert('Failed to set default device');
-      }
-      async function renameDevice(id, current) {
-        const name = prompt('New machine name:', current);
-        if (!name || !name.trim() || name.trim() === current) return;
-        const res = await fetch('/api/devices/' + encodeURIComponent(id), {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': CSRF },
-          body: JSON.stringify({ name: name.trim() })
-        });
-        if (res.ok) location.reload();
-        else alert('Failed to rename device');
-      }
-      async function revokeDevice(id, name) {
-        if (!confirm('Revoke machine "' + name + '"? Active connections will be disconnected immediately.')) return;
-        const res = await fetch('/api/devices/' + encodeURIComponent(id), {
-          method: 'DELETE',
-          headers: { 'X-CSRF-Token': CSRF }
-        });
-        if (res.ok) location.reload();
-        else alert('Failed to revoke device');
-      }
-    </script>`,
+    <script src="/assets/dashboard.js" defer></script>`,
+    `<meta name="csrf-token" content="${escapeHtml(options.csrfToken)}" />`,
   );
 }

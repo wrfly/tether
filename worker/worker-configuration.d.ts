@@ -4,7 +4,6 @@
 interface __BaseEnv_Env {
 	OAUTH_KV: KVNamespace;
 	DB: D1Database;
-	GATEWAY_PUBLIC_URL: "http://127.0.0.1:8787";
 	USER_HUB: DurableObjectNamespace<import("./src/index").UserHubDO>;
 }
 declare namespace Cloudflare {
@@ -19,7 +18,7 @@ type StringifyValues<EnvType extends Record<string, unknown>> = {
 	[Binding in keyof EnvType]: EnvType[Binding] extends string ? EnvType[Binding] : string;
 };
 declare namespace NodeJS {
-	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "GATEWAY_PUBLIC_URL">> {}
+	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, never>> {}
 }
 declare module "*.txt" {
 	const value: string;
