@@ -35,6 +35,28 @@ func TestPathGuardContainment(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Dangling symlink inside root pointing to non-existent path outside root.
+	danglingEscape := filepath.Join(root, "dangling_out")
+	if err := os.Symlink(filepath.Join(outside, "future_dir"), danglingEscape); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dangling symlink pointing to non-existent file inside root.
+	danglingInside := filepath.Join(root, "dangling_in")
+	if err := os.Symlink(filepath.Join(root, "inside_target.txt"), danglingInside); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink inside root pointing to a valid subdirectory inside root.
+	subDir := filepath.Join(root, "real_sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	insideLink := filepath.Join(root, "link_sub")
+	if err := os.Symlink(subDir, insideLink); err != nil {
+		t.Fatal(err)
+	}
+
 	guard, err := NewPathGuard(root)
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
@@ -49,8 +71,20 @@ func TestPathGuardContainment(t *testing.T) {
 		t.Fatalf("unexpected resolved path: %s", got)
 	}
 
+	// Non-existent file inside root -> FILE_NOT_FOUND.
+	_, err = guard.ResolveExisting("missing.txt")
+	assertProtocolError(t, err, protocol.ErrFileNotFound)
+
+	// Non-existent file outside root -> PATH_OUTSIDE_ROOT (do not leak existence).
+	_, err = guard.ResolveExisting("../secret/does_not_exist.txt")
+	assertProtocolError(t, err, protocol.ErrPathOutsideRoot)
+
 	// Traversal via ..
 	_, err = guard.ResolveExisting("../secret/key.txt")
+	assertProtocolError(t, err, protocol.ErrPathOutsideRoot)
+
+	// Absolute path outside root.
+	_, err = guard.ResolveExisting(outsideFile)
 	assertProtocolError(t, err, protocol.ErrPathOutsideRoot)
 
 	// Traversal via symlink inside root.
@@ -61,6 +95,43 @@ func TestPathGuardContainment(t *testing.T) {
 	_, err = guard.ResolveForWrite("escape/new.txt")
 	assertProtocolError(t, err, protocol.ErrPathOutsideRoot)
 
+	// Multi-level nested write through symlink escaping root.
+	_, err = guard.ResolveForWrite("escape/a/b/c/new.txt")
+	assertProtocolError(t, err, protocol.ErrPathOutsideRoot)
+
+	// Dangling symlink escaping root must be rejected on write and read.
+	_, err = guard.ResolveForWrite("dangling_out/file.txt")
+	assertProtocolError(t, err, protocol.ErrPathOutsideRoot)
+	_, err = guard.ResolveForWrite("dangling_out")
+	assertProtocolError(t, err, protocol.ErrPathOutsideRoot)
+	_, err = guard.ResolveExisting("dangling_out/file.txt")
+	assertProtocolError(t, err, protocol.ErrPathOutsideRoot)
+
+	// Dangling symlink pointing inside root resolves inside root for write.
+	p, err := guard.ResolveForWrite("dangling_in")
+	if err != nil {
+		t.Fatalf("ResolveForWrite dangling_in: %v", err)
+	}
+	if filepath.Base(p) != "inside_target.txt" {
+		t.Fatalf("expected inside_target.txt, got %q", p)
+	}
+
+	// Valid symlink staying inside root.
+	p, err = guard.ResolveForWrite("link_sub/new.txt")
+	if err != nil {
+		t.Fatalf("ResolveForWrite link_sub/new.txt: %v", err)
+	}
+	if filepath.Base(filepath.Dir(p)) != "real_sub" {
+		t.Fatalf("expected real_sub parent, got %q", p)
+	}
+
+	// MkdirAll refuses to create directories through an escaping symlink.
+	_, err = guard.MkdirAll("escape/sub1/sub2")
+	assertProtocolError(t, err, protocol.ErrPathOutsideRoot)
+	if _, statErr := os.Stat(filepath.Join(outside, "sub1")); !os.IsNotExist(statErr) {
+		t.Fatalf("MkdirAll created directory outside root!")
+	}
+
 	// New nested file inside root is allowed.
 	newPath, err := guard.ResolveForWrite("sub/dir/new.txt")
 	if err != nil {
@@ -68,6 +139,38 @@ func TestPathGuardContainment(t *testing.T) {
 	}
 	if !filepath.IsAbs(newPath) {
 		t.Fatalf("expected abs path, got %q", newPath)
+	}
+}
+
+func TestPathGuardRootSlashAllowed(t *testing.T) {
+	guard, err := NewPathGuard("/")
+	if err != nil {
+		t.Fatalf("NewPathGuard('/'): %v", err)
+	}
+	if guard.Root() != "/" {
+		t.Fatalf("expected root '/', got %q", guard.Root())
+	}
+
+	tmp := t.TempDir()
+	f := filepath.Join(tmp, "allowed.txt")
+	if err := os.WriteFile(f, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := guard.ResolveExisting(f)
+	if err != nil {
+		t.Fatalf("ResolveExisting under '/': %v", err)
+	}
+	if filepath.Base(got) != "allowed.txt" {
+		t.Fatalf("unexpected resolved path: %q", got)
+	}
+
+	w, err := guard.ResolveForWrite(filepath.Join(tmp, "nested", "new.txt"))
+	if err != nil {
+		t.Fatalf("ResolveForWrite under '/': %v", err)
+	}
+	if filepath.Base(w) != "new.txt" {
+		t.Fatalf("unexpected write path: %q", w)
 	}
 }
 

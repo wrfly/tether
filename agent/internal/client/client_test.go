@@ -1,0 +1,487 @@
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/wrfly/tether/agent/internal/protocol"
+	"github.com/wrfly/tether/agent/internal/tools"
+)
+
+func TestBuildConnectURL(t *testing.T) {
+	cases := map[string]string{
+		"https://gw.example.com":               "wss://gw.example.com/agent/connect",
+		"https://gw.example.com/":              "wss://gw.example.com/agent/connect",
+		"http://127.0.0.1:8787":                "ws://127.0.0.1:8787/agent/connect",
+		"https://gw.example.com/v1":            "wss://gw.example.com/v1/agent/connect",
+		"wss://gw.example.com/agent/connect":   "wss://gw.example.com/agent/connect",
+	}
+	for in, want := range cases {
+		got, err := BuildConnectURL(in)
+		if err != nil {
+			t.Fatalf("BuildConnectURL(%q): %v", in, err)
+		}
+		if got != want {
+			t.Fatalf("BuildConnectURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestClientHelloPingConcurrentToolsAndCancel(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "alpha.txt"), []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exec, err := tools.NewLocalExecutor(root, tools.LocalExecutorOptions{
+		JobManagerOptions: tools.JobManagerOptions{
+			DefaultWait:     3 * time.Second,
+			KillGracePeriod: 100 * time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		gotPing   atomic.Int32
+		resultsMu sync.Mutex
+		results   = make(map[string]protocol.ToolResultFrame)
+		allDone   = make(chan struct{})
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/agent/connect" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer tth_test_token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		ctx := r.Context()
+
+		// 1. Expect hello frame.
+		_, raw, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		var hello protocol.HelloFrame
+		if err := json.Unmarshal(raw, &hello); err != nil || hello.Type != protocol.FrameTypeHello {
+			t.Errorf("expected hello frame, got %s err=%v", string(raw), err)
+			return
+		}
+		if hello.ProtocolVersion != protocol.ProtocolVersion || len(hello.Capabilities) != 7 {
+			t.Errorf("unexpected hello contents: %+v", hello)
+			return
+		}
+
+		// 2. Reply hello_ack.
+		ackBytes, _ := json.Marshal(protocol.HelloAckFrame{
+			Type:                 protocol.FrameTypeHelloAck,
+			ProtocolVersion:      protocol.ProtocolVersion,
+			DeviceID:             "dev-1",
+			UserID:               "user-1",
+			Name:                 hello.Name,
+			IsDefault:            true,
+			ServerTime:           time.Now().UTC().Format(time.RFC3339),
+			HeartbeatIntervalSec: 30,
+		})
+		_ = conn.Write(ctx, websocket.MessageText, ackBytes)
+
+		// 3. Dispatch 3 concurrent tool calls: read, write, and a long bash that we will cancel!
+		sendFrame := func(v any) {
+			b, _ := json.Marshal(v)
+			_ = conn.Write(ctx, websocket.MessageText, b)
+		}
+		sendFrame(protocol.ToolCallFrame{
+			Type:      protocol.FrameTypeToolCall,
+			CallID:    "call-read",
+			Tool:      protocol.ToolRead,
+			Args:      map[string]any{"path": "alpha.txt"},
+			TimeoutMs: 5000,
+		})
+		sendFrame(protocol.ToolCallFrame{
+			Type:      protocol.FrameTypeToolCall,
+			CallID:    "call-write",
+			Tool:      protocol.ToolWrite,
+			Args:      map[string]any{"path": "beta.txt", "content": "created", "reason": "test"},
+			TimeoutMs: 5000,
+		})
+		sendFrame(protocol.ToolCallFrame{
+			Type:      protocol.FrameTypeToolCall,
+			CallID:    "call-bash-cancel",
+			Tool:      protocol.ToolBash,
+			Args:      map[string]any{"command": "sleep 30", "reason": "cancel test"},
+			TimeoutMs: 10000,
+		})
+
+		// Cancel the long bash shortly after dispatching.
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			sendFrame(protocol.ToolCancelFrame{
+				Type:   protocol.FrameTypeToolCancel,
+				CallID: "call-bash-cancel",
+				Reason: "gateway_timeout",
+			})
+		}()
+
+		// Read tool_results and plain-text "ping" -> auto-reply "pong".
+		for {
+			_, msg, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			if string(msg) == protocol.HeartbeatPingText {
+				gotPing.Add(1)
+				_ = conn.Write(ctx, websocket.MessageText, []byte(protocol.HeartbeatPongText))
+				resultsMu.Lock()
+				done := len(results) == 3 && gotPing.Load() >= 1
+				resultsMu.Unlock()
+				if done {
+					select {
+					case <-allDone:
+					default:
+						close(allDone)
+					}
+				}
+				continue
+			}
+
+			var res protocol.ToolResultFrame
+			if err := json.Unmarshal(msg, &res); err == nil && res.Type == protocol.FrameTypeToolResult {
+				resultsMu.Lock()
+				results[res.CallID] = res
+				done := len(results) == 3 && gotPing.Load() >= 1
+				resultsMu.Unlock()
+				if done {
+					select {
+					case <-allDone:
+					default:
+						close(allDone)
+					}
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c := New(Options{
+		GatewayURL:        srv.URL,
+		DeviceID:          "dev-1",
+		DeviceToken:       "tth_test_token",
+		DeviceName:        "testbox",
+		RootDir:           root,
+		AgentVersion:      "0.1.0-test",
+		HeartbeatInterval: 60 * time.Millisecond,
+		PingTimeout:       500 * time.Millisecond,
+		InitialBackoff:    20 * time.Millisecond,
+		MaxBackoff:        100 * time.Millisecond,
+		HTTPClient:        srv.Client(),
+		Executor:          exec,
+	})
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- c.Run(ctx)
+	}()
+
+	select {
+	case <-allDone:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatalf("timed out waiting for concurrent tool results and ping/pong (gotPing=%d)", gotPing.Load())
+	}
+
+	cancel()
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("expected nil on graceful shutdown, got %v", err)
+	}
+
+	resultsMu.Lock()
+	defer resultsMu.Unlock()
+	if !results["call-read"].OK || results["call-read"].Data["total_lines"] != float64(1) {
+		t.Fatalf("unexpected call-read result: %+v", results["call-read"])
+	}
+	if !results["call-write"].OK {
+		t.Fatalf("unexpected call-write result: %+v", results["call-write"])
+	}
+	cancelRes := results["call-bash-cancel"]
+	if cancelRes.OK || cancelRes.Error == nil || cancelRes.Error.Code != protocol.ErrToolCancelled {
+		t.Fatalf("expected TOOL_CANCELLED for call-bash-cancel, got %+v", cancelRes)
+	}
+}
+
+func TestClientReconnectsAfterDrop(t *testing.T) {
+	root := t.TempDir()
+	exec, err := tools.NewLocalExecutor(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var connections atomic.Int32
+	reconnected := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		ctx := r.Context()
+		_, _, err = conn.Read(ctx) // hello
+		if err != nil {
+			return
+		}
+		ackBytes, _ := json.Marshal(protocol.HelloAckFrame{
+			Type:                 protocol.FrameTypeHelloAck,
+			ProtocolVersion:      protocol.ProtocolVersion,
+			DeviceID:             "dev-1",
+			UserID:               "u-1",
+			Name:                 "box",
+			HeartbeatIntervalSec: 30,
+		})
+		_ = conn.Write(ctx, websocket.MessageText, ackBytes)
+
+		n := connections.Add(1)
+		if n == 1 {
+			// Abruptly drop first connection to trigger exponential backoff reconnect.
+			_ = conn.Close(websocket.StatusGoingAway, "simulated restart")
+			return
+		}
+		if n == 2 {
+			close(reconnected)
+		}
+		// Keep open until test cancels.
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c := New(Options{
+		GatewayURL:        srv.URL,
+		DeviceToken:       "tth_ok",
+		DeviceName:        "box",
+		RootDir:           root,
+		HeartbeatInterval: 1 * time.Second,
+		InitialBackoff:    20 * time.Millisecond,
+		MaxBackoff:        80 * time.Millisecond,
+		HTTPClient:        srv.Client(),
+		Executor:          exec,
+	})
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- c.Run(ctx) }()
+
+	select {
+	case <-reconnected:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatalf("expected reconnect within 3s, connections=%d", connections.Load())
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("unexpected Run error: %v", err)
+	}
+}
+
+func TestClientReconnectsOnMissedHeartbeatPongs(t *testing.T) {
+	root := t.TempDir()
+	exec, err := tools.NewLocalExecutor(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var connections atomic.Int32
+	reconnected := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		ctx := r.Context()
+		_, _, err = conn.Read(ctx) // hello
+		if err != nil {
+			return
+		}
+		ackBytes, _ := json.Marshal(protocol.HelloAckFrame{
+			Type:                 protocol.FrameTypeHelloAck,
+			ProtocolVersion:      protocol.ProtocolVersion,
+			DeviceID:             "dev-1",
+			UserID:               "u-1",
+			Name:                 "box",
+			HeartbeatIntervalSec: 30,
+		})
+		_ = conn.Write(ctx, websocket.MessageText, ackBytes)
+
+		n := connections.Add(1)
+		if n == 2 {
+			close(reconnected)
+		}
+		// Never reply "pong" on connection 1 so heartbeat times out after 2 missed pongs.
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c := New(Options{
+		GatewayURL:        srv.URL,
+		DeviceToken:       "tth_ok",
+		DeviceName:        "box",
+		RootDir:           root,
+		HeartbeatInterval: 40 * time.Millisecond,
+		PingTimeout:       40 * time.Millisecond,
+		InitialBackoff:    15 * time.Millisecond,
+		MaxBackoff:        40 * time.Millisecond,
+		HTTPClient:        srv.Client(),
+		Executor:          exec,
+	})
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- c.Run(ctx) }()
+
+	select {
+	case <-reconnected:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatalf("expected reconnect after missed pongs, connections=%d", connections.Load())
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("unexpected Run error: %v", err)
+	}
+}
+
+func TestClientStopsReconnectingOnFatalStatuses(t *testing.T) {
+	tests := []struct {
+		name      string
+		handler   func(w http.ResponseWriter, r *http.Request, hits *atomic.Int32)
+		wantErrIs error
+	}{
+		{
+			name: "http_401_unauthorized",
+			handler: func(w http.ResponseWriter, _ *http.Request, hits *atomic.Int32) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusUnauthorized)
+			},
+			wantErrIs: ErrUnauthorized,
+		},
+		{
+			name: "close_4001_device_revoked",
+			handler: func(w http.ResponseWriter, r *http.Request, hits *atomic.Int32) {
+				hits.Add(1)
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				_, _, _ = conn.Read(r.Context()) // hello
+				ackBytes, _ := json.Marshal(protocol.HelloAckFrame{
+					Type:            protocol.FrameTypeHelloAck,
+					ProtocolVersion: protocol.ProtocolVersion,
+					DeviceID:        "dev-1",
+					Name:            "box",
+				})
+				_ = conn.Write(r.Context(), websocket.MessageText, ackBytes)
+				_ = conn.Close(websocket.StatusCode(protocol.WSCloseDeviceRevoked), "DEVICE_REVOKED")
+			},
+			wantErrIs: ErrDeviceRevoked,
+		},
+		{
+			name: "close_4002_session_superseded",
+			handler: func(w http.ResponseWriter, r *http.Request, hits *atomic.Int32) {
+				hits.Add(1)
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				_, _, _ = conn.Read(r.Context()) // hello
+				ackBytes, _ := json.Marshal(protocol.HelloAckFrame{
+					Type:            protocol.FrameTypeHelloAck,
+					ProtocolVersion: protocol.ProtocolVersion,
+					DeviceID:        "dev-1",
+					Name:            "box",
+				})
+				_ = conn.Write(r.Context(), websocket.MessageText, ackBytes)
+				_ = conn.Close(websocket.StatusCode(protocol.WSCloseSessionSuperseded), "SESSION_SUPERSEDED")
+			},
+			wantErrIs: ErrSessionSuperseded,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			exec, err := tools.NewLocalExecutor(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				tc.handler(w, r, &hits)
+			}))
+			defer srv.Close()
+
+			c := New(Options{
+				GatewayURL:        srv.URL,
+				DeviceToken:       "tth_bad",
+				DeviceName:        "box",
+				RootDir:           root,
+				HeartbeatInterval: 1 * time.Second,
+				InitialBackoff:    10 * time.Millisecond,
+				MaxBackoff:        50 * time.Millisecond,
+				HTTPClient:        srv.Client(),
+				Executor:          exec,
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+
+			err = c.Run(ctx)
+			if !errors.Is(err, tc.wantErrIs) {
+				t.Fatalf("expected error %v, got %v", tc.wantErrIs, err)
+			}
+			if got := hits.Load(); got != 1 {
+				t.Fatalf("expected exactly 1 connection attempt (no reconnect), got %d", got)
+			}
+		})
+	}
+}
