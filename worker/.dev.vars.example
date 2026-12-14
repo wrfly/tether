@@ -4,3 +4,5 @@ GOOGLE_CLIENT_SECRET=replace-with-google-client-secret
 GITHUB_CLIENT_ID=replace-with-github-client-id
 GITHUB_CLIENT_SECRET=replace-with-github-client-secret
 SESSION_SECRET=replace-with-64-hex-char-random-secret
+# Optional: enable local dev sign-in at /auth/dev/login ONLY for local development (never set in production)
+# DEV_MODE=true
