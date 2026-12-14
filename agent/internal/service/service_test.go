@@ -1,0 +1,173 @@
+package service
+
+import (
+	"context"
+	"encoding/xml"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestRenderSystemdUnitAndEscaping(t *testing.T) {
+	spec := Spec{
+		BinaryPath: `/opt/my apps/tether`,
+		Dir:        `/home/alice/my "work" %dir`,
+		Name:       `dev$box`,
+		GatewayURL: `https://tether.example.com`,
+		ConfigPath: `/home/alice/.config/tether/custom.json`,
+	}
+
+	unit, err := RenderSystemdUnit(spec)
+	if err != nil {
+		t.Fatalf("RenderSystemdUnit: %v", err)
+	}
+
+	wantSubstrings := []string{
+		"[Unit]",
+		"[Service]",
+		`ExecStart="/opt/my apps/tether" "up" "--dir" "/home/alice/my \"work\" %%dir" "--name" "dev$$box" "--gateway" "https://tether.example.com" "--config" "/home/alice/.config/tether/custom.json"`,
+		`WorkingDirectory=/home/alice/my "work" %%dir`,
+		"Restart=on-failure",
+		"WantedBy=default.target",
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(unit, want) {
+			t.Fatalf("systemd unit missing %q:\n%s", want, unit)
+		}
+	}
+
+	// Control characters / newline injection must be rejected.
+	bad := spec
+	bad.Dir = "/tmp/ok\nExecStart=/bin/evil"
+	if _, err := RenderSystemdUnit(bad); err == nil {
+		t.Fatalf("expected error on newline injection in Dir")
+	}
+}
+
+func TestRenderLaunchdPlistAndXMLEscaping(t *testing.T) {
+	spec := Spec{
+		BinaryPath: `/Users/alice/My Apps/tether`,
+		Dir:        `/Users/alice/Repos & Projects/<demo>`,
+		Name:       `mac"pro'`,
+		GatewayURL: `https://tether.example.com`,
+		LogDir:     `/Users/alice/Library/Logs/tether`,
+	}
+
+	plist, err := RenderLaunchdPlist(spec)
+	if err != nil {
+		t.Fatalf("RenderLaunchdPlist: %v", err)
+	}
+
+	// Verify output is well-formed XML.
+	dec := xml.NewDecoder(strings.NewReader(plist))
+	for {
+		_, tokErr := dec.Token()
+		if tokErr != nil {
+			if tokErr.Error() == "EOF" {
+				break
+			}
+			t.Fatalf("rendered launchd plist is not valid XML: %v\n%s", tokErr, plist)
+		}
+	}
+
+	if !strings.Contains(plist, `<string>io.tether.agent</string>`) {
+		t.Fatalf("missing Label in plist:\n%s", plist)
+	}
+	if !strings.Contains(plist, `Repos &amp; Projects/&lt;demo&gt;`) {
+		t.Fatalf("missing XML-escaped Dir in plist:\n%s", plist)
+	}
+	if !strings.Contains(plist, `agent.out.log`) || !strings.Contains(plist, `agent.err.log`) {
+		t.Fatalf("missing log paths in plist:\n%s", plist)
+	}
+}
+
+func TestManagerInstallStatusUninstallTempDirLinuxAndDarwin(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			fakeHome := t.TempDir()
+			var cmds []string
+			active := false
+
+			mgr := &Manager{
+				GOOS:    goos,
+				HomeDir: fakeHome,
+				RunCmd: func(_ context.Context, name string, args ...string) (string, error) {
+					line := name + " " + strings.Join(args, " ")
+					cmds = append(cmds, line)
+					switch {
+					case name == "systemctl" && len(args) >= 2 && args[1] == "enable":
+						active = true
+						return "", nil
+					case name == "systemctl" && len(args) >= 2 && args[1] == "disable":
+						active = false
+						return "", nil
+					case name == "systemctl" && len(args) >= 2 && args[1] == "is-active":
+						if active {
+							return "active", nil
+						}
+						return "inactive", os.ErrNotExist
+					case name == "launchctl" && len(args) >= 1 && args[0] == "load":
+						active = true
+						return "", nil
+					case name == "launchctl" && len(args) >= 1 && args[0] == "unload":
+						active = false
+						return "", nil
+					case name == "launchctl" && len(args) >= 1 && args[0] == "list":
+						if active {
+							return `"Label" = "io.tether.agent";`, nil
+						}
+						return "", os.ErrNotExist
+					default:
+						return "", nil
+					}
+				},
+			}
+
+			spec := Spec{
+				BinaryPath: "/usr/local/bin/tether",
+				Dir:        filepath.Join(fakeHome, "workspace"),
+				Name:       "test-machine",
+				GatewayURL: "https://tether.example.com",
+			}
+
+			svcPath, err := mgr.Install(context.Background(), spec)
+			if err != nil {
+				t.Fatalf("Install(%s): %v", goos, err)
+			}
+			if !strings.HasPrefix(svcPath, fakeHome) {
+				t.Fatalf("service path %q escaped temp dir %q", svcPath, fakeHome)
+			}
+			raw, err := os.ReadFile(svcPath)
+			if err != nil {
+				t.Fatalf("read written service file: %v", err)
+			}
+			if len(raw) == 0 {
+				t.Fatalf("written service file is empty")
+			}
+
+			st, err := mgr.Status(context.Background())
+			if err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+			if !st.Installed || !st.Running {
+				t.Fatalf("expected installed & running, got %+v", st)
+			}
+
+			if err := mgr.Uninstall(context.Background()); err != nil {
+				t.Fatalf("Uninstall: %v", err)
+			}
+			if _, statErr := os.Stat(svcPath); !os.IsNotExist(statErr) {
+				t.Fatalf("expected service file removed after Uninstall, statErr=%v", statErr)
+			}
+
+			st, err = mgr.Status(context.Background())
+			if err != nil {
+				t.Fatalf("Status after uninstall: %v", err)
+			}
+			if st.Installed || st.Running {
+				t.Fatalf("expected not installed & not running after uninstall, got %+v", st)
+			}
+		})
+	}
+}
