@@ -277,7 +277,16 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
       expect(zhDashHtml).toContain('href="/dashboard" aria-current="page"');
       expect(zhDashHtml).toContain('href="/dashboard/guide"');
       expect(zhDashHtml).toContain('href="/dashboard/settings"');
-      // Quick Connect one-click copy boxes for MCP URL and login command remain intact
+      // Quick Connect stacks MCP URL and login command into two full-width rows with one-click copy
+      expect(zhDashHtml).toContain(".copy-stack { display: flex; flex-direction: column; gap: 16px; }");
+      expect(zhDashHtml).toContain("overflow-x: auto;");
+      expect(zhDashHtml).toContain("white-space: nowrap;");
+      expect(zhDashHtml).toContain('<div class="copy-stack">');
+      expect(zhDashHtml).not.toContain('<div class="grid-2">');
+      const zhMcpIdx = zhDashHtml.indexOf('data-copy-item="mcp-url"');
+      const zhLoginIdx = zhDashHtml.indexOf('data-copy-item="device-login"');
+      expect(zhMcpIdx).toBeGreaterThan(-1);
+      expect(zhLoginIdx).toBeGreaterThan(zhMcpIdx);
       expect(zhDashHtml).toContain(`data-copy-box data-copy-text="${TEST_ORIGIN}/mcp"`);
       expect(zhDashHtml).toContain(`data-copy-box data-copy-text="tether login --gateway ${TEST_ORIGIN}"`);
       expect(zhDashHtml).toContain('data-action="copy-text"');
@@ -352,6 +361,12 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
       expect(enDashHtml).toContain('<html lang="en">');
       expect(enDashHtml).toContain("Tether Console");
       expect(enDashHtml).toContain("Quick Connect (Click to Copy)");
+      expect(enDashHtml).toContain('<div class="copy-stack">');
+      expect(enDashHtml).not.toContain('<div class="grid-2">');
+      const enMcpIdx = enDashHtml.indexOf('data-copy-item="mcp-url"');
+      const enLoginIdx = enDashHtml.indexOf('data-copy-item="device-login"');
+      expect(enMcpIdx).toBeGreaterThan(-1);
+      expect(enLoginIdx).toBeGreaterThan(enMcpIdx);
       expect(enDashHtml).toContain("Linked Machines (2)");
       expect(enDashHtml).not.toContain("Copy device ID");
       expect(enDashHtml).not.toContain("copy-chip");

@@ -721,7 +721,8 @@ a.stat-pill:hover { border-color: rgba(79, 140, 255, 0.5); color: var(--text); }
   background: var(--muted);
 }
 .dot-ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18); }
-.copy-item { display: flex; flex-direction: column; gap: 6px; }
+.copy-stack { display: flex; flex-direction: column; gap: 16px; }
+.copy-item { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .copy-item-head {
   display: flex;
   justify-content: space-between;
@@ -737,6 +738,7 @@ a.stat-pill:hover { border-color: rgba(79, 140, 255, 0.5); color: var(--text); }
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  width: 100%;
   padding: 8px 10px 8px 12px;
   background: #0b0e15;
   border: 1px solid var(--border);
@@ -760,6 +762,8 @@ a.stat-pill:hover { border-color: rgba(79, 140, 255, 0.5); color: var(--text); }
   flex: 1;
   min-width: 0;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
   white-space: nowrap;
   background: transparent;
   border: 0;
@@ -836,6 +840,7 @@ a.stat-pill:hover { border-color: rgba(79, 140, 255, 0.5); color: var(--text); }
   .card { padding: 18px 16px; }
   .dash-nav { gap: 6px; }
   .dash-tab { flex: 1 1 auto; justify-content: center; padding: 8px 10px; font-size: 0.86rem; }
+  .copy-stack { gap: 14px; }
   .copy-field { padding: 8px; }
   .device-path { max-width: 180px; }
 }
@@ -1807,7 +1812,7 @@ function renderDashboardDevicesSection(options: {
         <h2 style="margin-bottom: 0;">${isZh ? "快速接入（点击即可复制）" : "Quick Connect (Click to Copy)"}</h2>
         <a class="copy-link" href="/dashboard/guide">${isZh ? "完整使用教程 &rarr;" : "Full Setup Guide &rarr;"}</a>
       </div>
-      <div class="grid-2">
+      <div class="copy-stack">
         ${renderCopyBox({
           label: isZh ? "MCP 地址" : "MCP Endpoint URL",
           value: mcpUrl,
