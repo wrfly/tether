@@ -28,7 +28,12 @@ import {
 } from "./device-api";
 import { getPublicOrigin, isLoopbackHostname, logEvent, type TetherEnv } from "./env";
 import { mcpApiHandler } from "./mcp";
-import { faviconIcoResponse, logoJpgResponse, logoPngResponse } from "./logo-asset";
+import {
+  appleTouchIconResponse,
+  faviconIcoResponse,
+  logoJpgResponse,
+  logoPngResponse,
+} from "./logo-asset";
 import { MCP_TOOLS, PROTOCOL_VERSION } from "./protocol";
 import { dashboardScriptResponse, siteScriptResponse } from "./ui";
 
@@ -51,13 +56,18 @@ function matchStaticAsset(pathname: string, method: string): Response | null {
       : new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
   }
 
+  if (pathname === "/assets/logo.png") {
+    return isReadMethod
+      ? logoPngResponse(method)
+      : new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+  }
+
   if (
-    pathname === "/assets/logo.png" ||
     pathname === "/apple-touch-icon.png" ||
     pathname === "/apple-touch-icon-precomposed.png"
   ) {
     return isReadMethod
-      ? logoPngResponse(method)
+      ? appleTouchIconResponse(method)
       : new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
   }
 

@@ -55,7 +55,7 @@ function assertHeaderAndFooterLayout(html: string): void {
   expect(html).toContain('<link rel="icon" href="/favicon.ico" sizes="any" type="image/x-icon" />');
   expect(html).toContain('<link rel="shortcut icon" href="/favicon.ico" type="image/x-icon" />');
   expect(html).toContain('<link rel="icon" type="image/png" sizes="128x128" href="/assets/logo.png" />');
-  expect(html).toContain('<link rel="apple-touch-icon" sizes="128x128" href="/apple-touch-icon.png" />');
+  expect(html).toContain('<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />');
 }
 
 describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
@@ -77,7 +77,13 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
     expect(jpgHead.headers.get("Content-Length")).toBe(String(jpgBytes.byteLength));
     expect((await jpgHead.arrayBuffer()).byteLength).toBe(0);
 
-    for (const pngPath of ["/assets/logo.png", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"]) {
+    const expectedPngDimensions: Record<string, [number, number]> = {
+      "/assets/logo.png": [128, 128],
+      "/apple-touch-icon.png": [180, 180],
+      "/apple-touch-icon-precomposed.png": [180, 180],
+    };
+
+    for (const [pngPath, [expectedW, expectedH]] of Object.entries(expectedPngDimensions)) {
       const pngRes = await exports.default.fetch(`${TEST_ORIGIN}${pngPath}`);
       expect(pngRes.status).toBe(200);
       expect(pngRes.headers.get("Content-Type")).toBe("image/png");
@@ -86,6 +92,9 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
       const pngBytes = new Uint8Array(await pngRes.arrayBuffer());
       expect(pngBytes.byteLength).toBeGreaterThan(1000);
       expect(Array.from(pngBytes.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+      const view = new DataView(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength);
+      expect(view.getUint32(16, false)).toBe(expectedW);
+      expect(view.getUint32(20, false)).toBe(expectedH);
       expect(pngRes.headers.get("Content-Length")).toBe(String(pngBytes.byteLength));
 
       const pngHead = await exports.default.fetch(`${TEST_ORIGIN}${pngPath}`, { method: "HEAD" });
@@ -103,6 +112,8 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
     const icoBytes = new Uint8Array(await icoRes.arrayBuffer());
     expect(icoBytes.byteLength).toBeGreaterThan(500);
     expect(Array.from(icoBytes.slice(0, 4))).toEqual([0x00, 0x00, 0x01, 0x00]);
+    const icoView = new DataView(icoBytes.buffer, icoBytes.byteOffset, icoBytes.byteLength);
+    expect(icoView.getUint16(4, true)).toBe(2); // 32x32 + 16x16 multi-frame ICO
     expect(icoRes.headers.get("Content-Length")).toBe(String(icoBytes.byteLength));
 
     const icoHead = await exports.default.fetch(`${TEST_ORIGIN}/favicon.ico`, { method: "HEAD" });
