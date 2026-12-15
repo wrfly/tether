@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/wrfly/tether/agent/internal/client"
+	"github.com/wrfly/tether/agent/internal/config"
 	"github.com/wrfly/tether/agent/internal/service"
 )
 
@@ -26,6 +27,15 @@ func TestCLIVersionAndHelp(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "tether <command>") {
 		t.Fatalf("unexpected help output: %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"login", "--help"}, &out, &errBuf); err != nil {
+		t.Fatalf("login --help failed: %v", err)
+	}
+	if !strings.Contains(errBuf.String(), config.DefaultGatewayURL) {
+		t.Fatalf("expected login --help to show default %s, got:\n%s", config.DefaultGatewayURL, errBuf.String())
 	}
 
 	out.Reset()
@@ -60,5 +70,23 @@ func TestExitCodeForError(t *testing.T) {
 		if got := exitCodeForError(err); got != service.FatalExitCode {
 			t.Fatalf("expected fatal exit code %d for %v, got %d", service.FatalExitCode, err, got)
 		}
+	}
+}
+
+func TestResolveLoginGatewayURLPrecedence(t *testing.T) {
+	if got := resolveLoginGatewayURL("", "", "", ""); got != config.DefaultGatewayURL {
+		t.Fatalf("default gateway mismatch: got %q, want %q", got, config.DefaultGatewayURL)
+	}
+	if got := resolveLoginGatewayURL("", "", "", "https://saved.example.com"); got != "https://saved.example.com" {
+		t.Fatalf("saved gateway mismatch: got %q", got)
+	}
+	if got := resolveLoginGatewayURL("", "", "https://env.example.com", "https://saved.example.com"); got != "https://env.example.com" {
+		t.Fatalf("env gateway mismatch: got %q", got)
+	}
+	if got := resolveLoginGatewayURL("", "https://flag.example.com", "https://env.example.com", "https://saved.example.com"); got != "https://flag.example.com" {
+		t.Fatalf("gateway flag mismatch: got %q", got)
+	}
+	if got := resolveLoginGatewayURL("https://server.example.com", "https://flag.example.com", "https://env.example.com", "https://saved.example.com"); got != "https://server.example.com" {
+		t.Fatalf("server flag mismatch: got %q", got)
 	}
 }

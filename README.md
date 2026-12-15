@@ -63,8 +63,8 @@ make agent-build
 ### 2. Log in & Connect Your Machine
 
 ```sh
-# 1) Authenticate via browser Device Flow (Google or GitHub) and mint a per-machine token
-tether login --gateway https://<your-tether-host>
+# 1) Authenticate via browser Device Flow (defaults to https://tether.kfd.me; override with --gateway or TETHER_GATEWAY)
+tether login
 
 # 2) Connect this machine scoped to a working directory
 tether up --name macbook --dir ~/workspace
@@ -76,7 +76,7 @@ tether service install --name macbook --dir ~/workspace
 ### 3. Add Tether to Gemini Connected Apps
 
 1. Open [gemini.google.com](https://gemini.google.com) → **Settings** → **Connected Apps** → **Add a custom app** (personal accounts require *Keep Activity* enabled).
-2. Enter the Tether MCP URL: `https://<your-tether-host>/mcp`.
+2. Enter the Tether MCP URL: `https://tether.kfd.me/mcp` (or `https://<your-tether-host>/mcp` if self-hosted).
 3. Complete the OAuth login (Google or GitHub). Once linked, the same connection syncs to the Gemini mobile app and stays active across turns in a chat (or bind it to a Gem to avoid `@` mentions).
 
 ---

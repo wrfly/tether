@@ -75,7 +75,7 @@ func runLogin(args []string, stdout, stderr io.Writer) error {
 		cfgFlag    string
 	)
 	fs.StringVar(&serverURL, "server", "", "Tether Gateway URL (alias for --gateway)")
-	fs.StringVar(&gatewayURL, "gateway", "", "Tether Gateway URL (e.g. https://tether.example.com)")
+	fs.StringVar(&gatewayURL, "gateway", "", fmt.Sprintf("Tether Gateway URL (overrides %s; default %s)", config.EnvGatewayURL, config.DefaultGatewayURL))
 	fs.StringVar(&name, "name", "", "Machine display name (defaults to hostname)")
 	fs.StringVar(&cfgFlag, "config", "", "Path to config file (overrides TETHER_CONFIG)")
 
@@ -91,15 +91,11 @@ func runLogin(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	targetURL := firstNonEmpty(serverURL, gatewayURL)
-	if targetURL == "" {
-		if existing, loadErr := config.Load(cfgPath); loadErr == nil && existing.GatewayURL != "" {
-			targetURL = existing.GatewayURL
-		}
+	existingGateway := ""
+	if existing, loadErr := config.Load(cfgPath); loadErr == nil && existing.GatewayURL != "" {
+		existingGateway = existing.GatewayURL
 	}
-	if targetURL == "" {
-		return errors.New("gateway URL required: pass --server <url> or --gateway <url>")
-	}
+	targetURL := resolveLoginGatewayURL(serverURL, gatewayURL, os.Getenv(config.EnvGatewayURL), existingGateway)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -162,7 +158,7 @@ func runUp(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("invalid config %s: %w", cfgPath, err)
 	}
 
-	targetGateway := firstNonEmpty(serverURL, gatewayURL, cfg.GatewayURL)
+	targetGateway := firstNonEmpty(serverURL, gatewayURL, os.Getenv(config.EnvGatewayURL), cfg.GatewayURL)
 	targetName := firstNonEmpty(name, cfg.DeviceName)
 
 	exec, err := tools.NewLocalExecutor(dir)
@@ -286,6 +282,10 @@ func runService(args []string, stdout, stderr io.Writer) error {
 	}
 }
 
+func resolveLoginGatewayURL(serverURL, gatewayURL, envGateway, existingGateway string) string {
+	return firstNonEmpty(serverURL, gatewayURL, envGateway, existingGateway, config.DefaultGatewayURL)
+}
+
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if strings.TrimSpace(v) != "" {
@@ -296,14 +296,15 @@ func firstNonEmpty(values ...string) string {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, `Tether Agent CLI — connect your local machine to Gemini via Tether MCP Gateway.
+	fmt.Fprintf(w, `Tether Agent CLI — connect your local machine to Gemini via Tether MCP Gateway.
 
 Usage:
   tether <command> [flags]
 
 Commands:
-  login     Authenticate via browser Device Flow and save per-machine token
+  login     Authenticate via browser Device Flow and save per-machine token (default %s)
   up        Connect outbound WSS to Tether Gateway and serve local MCP tools
   service   Install, uninstall, or check background user service (launchd / systemd --user)
-  version   Print tether version and protocol info`)
+  version   Print tether version and protocol info
+`, config.DefaultGatewayURL)
 }
