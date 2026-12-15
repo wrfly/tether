@@ -505,4 +505,254 @@ describe("/agent/connect, UserHubDO Hibernation, timeout tool_cancel, and /mcp g
 
     agentGpu.ws.close(1000, "done");
   });
+
+  it("ignores stale/CLOSING/superseded zombie sockets and prefers newest OPEN socket across reconnects", async () => {
+    const oauth = await completeOAuthFlow({
+      user: { sub: "zombie-ws-u1", email: "zombie@example.com", name: "Zombie Test User" },
+      state: "state-zombie",
+    });
+    const dev = await provisionDevice(oauth.jar, "robot");
+
+    // 1. Connect initial agent, then supersede with a second connection.
+    const first = await connectMockAgent(dev.device_token, {
+      name: "robot",
+      root_dir: "/workspace/v1",
+    });
+    const firstClosePromise = first.waitForClose();
+    const second = await connectMockAgent(dev.device_token, {
+      name: "robot",
+      root_dir: "/workspace/v2",
+    });
+    await firstClosePromise;
+
+    const userId = second.helloAck.user_id;
+    const hub = env.USER_HUB.getByName(userId);
+
+    // 2. Inject simulated zombie sockets AFTER the live socket in `ctx.getWebSockets()`
+    // to reproduce the exact workerd production failure where a half-open superseded
+    // socket lingers in CLOSING state (or arbitrary iteration order) after reconnect.
+    const liveCallPromise = runInDurableObject(hub, async (instance, state) => {
+      const liveSockets = state.getWebSockets(dev.device_id);
+      expect(liveSockets).toHaveLength(1);
+      const liveWs = liveSockets[0];
+      const liveAtt = liveWs.deserializeAttachment() as Record<string, unknown>;
+
+      // Case A: A pre-existing zombie in CLOSING state (no superseded flag, readyState = CLOSING)
+      // returned AFTER liveWs by ctx.getWebSockets().
+      const closingZombie = {
+        readyState: WebSocket.CLOSING,
+        deserializeAttachment: () => ({
+          ...liveAtt,
+          connectedAt: "2026-12-15T18:59:08.810Z",
+          connectedAtMs: 1_700_000_000_000,
+          connectedSeq: 1,
+        }),
+        serializeAttachment: () => {
+          throw new Error("cannot serialize on closing socket");
+        },
+        send: () => {
+          throw new Error("connection closed");
+        },
+        close: () => {},
+      } as unknown as WebSocket;
+
+      // Case B: A superseded socket still reporting OPEN, returned AFTER liveWs.
+      const supersededZombie = {
+        readyState: WebSocket.OPEN,
+        deserializeAttachment: () => ({
+          ...liveAtt,
+          connectedAt: "2026-12-15T23:59:59.000Z",
+          connectedAtMs: Date.now() + 60_000,
+          connectedSeq: 999,
+          superseded: true,
+        }),
+        serializeAttachment: () => {},
+        send: () => {
+          throw new Error("superseded socket should never be used");
+        },
+        close: () => {},
+      } as unknown as WebSocket;
+
+      // Case C: An older OPEN socket returned AFTER liveWs (tests timestamp/seq tie-breaking).
+      const olderOpenSocket = {
+        readyState: WebSocket.OPEN,
+        deserializeAttachment: () => ({
+          ...liveAtt,
+          connectedAt: "2026-12-15T18:00:00.000Z",
+          connectedAtMs: 1_600_000_000_000,
+          connectedSeq: 0,
+        }),
+        serializeAttachment: () => {},
+        send: () => {
+          throw new Error("older socket should not beat newer liveWs");
+        },
+        close: () => {},
+      } as unknown as WebSocket;
+
+      const origGetWebSockets = state.getWebSockets.bind(state);
+      (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets = (
+        tag?: string,
+      ) => {
+        const real = origGetWebSockets(tag);
+        if (!tag || tag === dev.device_id) {
+          return [...real, closingZombie, supersededZombie, olderOpenSocket];
+        }
+        return real;
+      };
+
+      try {
+        // Late hello frame on superseded socket must be ignored and must not overwrite root_dir.
+        await instance.webSocketMessage(
+          supersededZombie,
+          JSON.stringify({
+            type: "hello",
+            protocol_version: 1,
+            device_id: dev.device_id,
+            name: "stale-name",
+            root_dir: "/stale/path",
+          }),
+        );
+
+        const machinesBefore = await instance.listMachines();
+        expect(machinesBefore).toHaveLength(1);
+        expect(machinesBefore[0].online).toBe(true);
+        expect(machinesBefore[0].root_dir).toBe("/workspace/v2");
+
+        // Invoke a tool call: MUST select liveWs, NOT closingZombie/supersededZombie/olderOpenSocket.
+        return await instance.invokeTool({
+          callId: "call-zombie-bypass",
+          tool: "read",
+          args: { path: "README.md", machine: "robot" },
+          timeoutMs: 5000,
+        });
+      } finally {
+        (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets =
+          origGetWebSockets;
+      }
+    });
+
+    const frame = await second.nextMessage<ToolCallFrame>();
+    expect(frame.call_id).toBe("call-zombie-bypass");
+    expect(frame.tool).toBe("read");
+    second.ws.send(
+      JSON.stringify({
+        type: "tool_result",
+        call_id: frame.call_id,
+        ok: true,
+        text: "ok via live socket",
+        duration_ms: 4,
+      } satisfies ToolResultFrame),
+    );
+
+    const callResult = await liveCallPromise;
+    expect(callResult.ok).toBe(true);
+    expect(callResult.text).toBe("ok via live socket");
+
+    // 3. Verify that if ONLY a zombie CLOSING socket remains when the live socket disconnects,
+    // `listMachines()` accurately reports `online: false` and `invokeTool` quarantines any broken socket.
+    await runInDurableObject(hub, async (instance, state) => {
+      const liveWs = state.getWebSockets(dev.device_id)[0];
+      const liveAtt = liveWs.deserializeAttachment() as Record<string, unknown>;
+      const closingOnly = {
+        readyState: WebSocket.CLOSING,
+        deserializeAttachment: () => ({ ...liveAtt }),
+        serializeAttachment: () => {},
+        send: () => {
+          throw new Error("connection closed");
+        },
+        close: () => {},
+      } as unknown as WebSocket;
+
+      const origGetWebSockets = state.getWebSockets.bind(state);
+      (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets = (
+        tag?: string,
+      ) => {
+        if (!tag || tag === dev.device_id) {
+          return [closingOnly];
+        }
+        return origGetWebSockets(tag);
+      };
+
+      try {
+        await instance.webSocketClose(liveWs, 1000, "bye");
+        const machines = await instance.listMachines();
+        expect(machines).toHaveLength(1);
+        expect(machines[0].online).toBe(false);
+      } finally {
+        (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets =
+          origGetWebSockets;
+      }
+    });
+
+    second.ws.close(1000, "done");
+  });
+
+  it("quarantines a socket whose ws.send() throws so subsequent list_machines reflects offline", async () => {
+    const oauth = await completeOAuthFlow({
+      user: { sub: "send-fail-u1", email: "sendfail@example.com", name: "SendFail User" },
+      state: "state-sendfail",
+    });
+    const dev = await provisionDevice(oauth.jar, "flaky-box");
+    const agent = await connectMockAgent(dev.device_token, {
+      name: "flaky-box",
+      root_dir: "/workspace",
+    });
+
+    const hub = env.USER_HUB.getByName(agent.helloAck.user_id);
+
+    await runInDurableObject(hub, async (instance, state) => {
+      const realWs = state.getWebSockets(dev.device_id)[0];
+      let storedAtt = realWs.deserializeAttachment() as Record<string, unknown>;
+      let closed = false;
+
+      const brokenWs = {
+        get readyState() {
+          return closed ? WebSocket.CLOSED : WebSocket.OPEN;
+        },
+        deserializeAttachment: () => storedAtt,
+        serializeAttachment: (next: Record<string, unknown>) => {
+          storedAtt = next;
+        },
+        send: () => {
+          throw new Error("connection closed");
+        },
+        close: () => {
+          closed = true;
+        },
+      } as unknown as WebSocket;
+
+      const origGetWebSockets = state.getWebSockets.bind(state);
+      (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets = (
+        tag?: string,
+      ) => {
+        if (!tag || tag === dev.device_id) {
+          return [brokenWs];
+        }
+        return origGetWebSockets(tag);
+      };
+
+      try {
+        const res = await instance.invokeTool({
+          callId: "call-send-throws",
+          tool: "read",
+          args: { path: "a.txt", machine: "flaky-box" },
+          timeoutMs: 2000,
+        });
+        expect(res.ok).toBe(false);
+        expect(res.error?.code).toBe(ERROR_CODES.MACHINE_OFFLINE);
+        expect(res.error?.message).toContain("connection closed");
+        expect(storedAtt.superseded).toBe(true);
+        expect(closed).toBe(true);
+
+        const machines = await instance.listMachines();
+        expect(machines).toHaveLength(1);
+        expect(machines[0].online).toBe(false);
+      } finally {
+        (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets =
+          origGetWebSockets;
+      }
+    });
+
+    agent.ws.close(1000, "done");
+  });
 });

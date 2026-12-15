@@ -122,6 +122,9 @@ export interface MachineSocketAttachment {
   workspaces?: WorkspaceInfo[];
   agentVersion?: string;
   connectedAt: string;
+  connectedAtMs?: number;
+  connectedSeq?: number;
+  superseded?: boolean;
 }
 
 interface MachineRow {
@@ -311,6 +314,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
   // Active only during in-flight RPC calls (DO never hibernates while an RPC Promise is pending).
   private readonly pendingCalls = new Map<string, PendingCall>();
   private readonly pendingApprovalWaiters = new Map<string, PendingApprovalWaiter>();
+  private nextSocketSeq = 0;
 
   constructor(ctx: DurableObjectState, env: TetherEnv) {
     super(ctx, env);
@@ -442,18 +446,25 @@ export class UserHubDO extends DurableObject<TetherEnv> {
 
     // Supersede any existing WebSocket connections for the same device_id with close code 4002.
     const existingSockets = this.ctx.getWebSockets(deviceId);
+    let supersededCount = 0;
     for (const oldWs of existingSockets) {
+      if (this.isSocketLive(oldWs)) {
+        supersededCount++;
+      }
       this.failPendingCallsForSocket(
         oldWs,
         ERROR_CODES.SESSION_SUPERSEDED,
         "Connection replaced by a newer agent session",
       );
-      this.safeSendJson(oldWs, {
-        type: "error",
-        code: ERROR_CODES.SESSION_SUPERSEDED,
-        message: "A newer connection for this device replaced this session.",
-        fatal: false,
-      } satisfies ErrorFrame);
+      this.markSocketSuperseded(oldWs);
+      if (oldWs.readyState === WebSocket.OPEN) {
+        this.safeSendJson(oldWs, {
+          type: "error",
+          code: ERROR_CODES.SESSION_SUPERSEDED,
+          message: "A newer connection for this device replaced this session.",
+          fatal: false,
+        } satisfies ErrorFrame);
+      }
       try {
         oldWs.close(WS_CLOSE_CODES.SESSION_SUPERSEDED, "SESSION_SUPERSEDED");
       } catch {
@@ -467,7 +478,8 @@ export class UserHubDO extends DurableObject<TetherEnv> {
     // Accept socket with Hibernation API tagged by deviceId.
     this.ctx.acceptWebSocket(server, [deviceId]);
 
-    const now = new Date().toISOString();
+    const connectedAtMs = Date.now();
+    const now = new Date(connectedAtMs).toISOString();
     const existingRow = this.ctx.storage.sql
       .exec<MachineRow>("SELECT * FROM machines WHERE device_id = ?", deviceId)
       .toArray()[0];
@@ -488,6 +500,8 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       agentVersion:
         sanitizeMeta(agentVersion, MAX_META_SHORT_LENGTH) ?? existingRow?.agent_version ?? undefined,
       connectedAt: now,
+      connectedAtMs,
+      connectedSeq: ++this.nextSocketSeq,
     };
     server.serializeAttachment(attachment);
 
@@ -507,7 +521,8 @@ export class UserHubDO extends DurableObject<TetherEnv> {
     logEvent("info", "agent_ws_connected", {
       user_id: userId,
       device_id: deviceId,
-      superseded_count: existingSockets.length,
+      superseded_count: supersededCount,
+      stale_socket_count: existingSockets.length - supersededCount,
     });
 
     return new Response(null, { status: 101, webSocket: client });
@@ -584,7 +599,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
         device_id: deviceId,
         name: updates.name,
         is_default: updates.is_default ?? false,
-        online: this.ctx.getWebSockets(deviceId).length > 0,
+        online: this.getLiveSockets(deviceId).length > 0,
       });
     }
 
@@ -607,7 +622,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
 
     // Keep hibernatable socket attachments in sync with renamed machine.
     if (updates.name !== undefined) {
-      for (const ws of this.ctx.getWebSockets(deviceId)) {
+      for (const ws of this.getLiveSockets(deviceId)) {
         const attachment = ws.deserializeAttachment() as MachineSocketAttachment | null;
         if (attachment) {
           ws.serializeAttachment({ ...attachment, name: nextName } satisfies MachineSocketAttachment);
@@ -618,7 +633,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
     const row = this.ctx.storage.sql
       .exec<MachineRow>("SELECT * FROM machines WHERE device_id = ?", deviceId)
       .one();
-    const live = this.ctx.getWebSockets(deviceId).length > 0;
+    const live = this.getLiveSockets(deviceId).length > 0;
     return {
       ...this.rowToMachineInfo(row),
       online: live || (row.connected_at === null && row.online === 1),
@@ -631,18 +646,25 @@ export class UserHubDO extends DurableObject<TetherEnv> {
    */
   async revokeDevice(deviceId: string): Promise<{ kicked: number }> {
     const sockets = this.ctx.getWebSockets(deviceId);
+    let kicked = 0;
     for (const ws of sockets) {
+      if (this.isSocketLive(ws)) {
+        kicked++;
+      }
       this.failPendingCallsForSocket(
         ws,
         ERROR_CODES.DEVICE_REVOKED,
         "Device token has been revoked",
       );
-      this.safeSendJson(ws, {
-        type: "error",
-        code: ERROR_CODES.DEVICE_REVOKED,
-        message: "This device has been revoked by the account owner.",
-        fatal: true,
-      } satisfies ErrorFrame);
+      this.markSocketSuperseded(ws);
+      if (ws.readyState === WebSocket.OPEN) {
+        this.safeSendJson(ws, {
+          type: "error",
+          code: ERROR_CODES.DEVICE_REVOKED,
+          message: "This device has been revoked by the account owner.",
+          fatal: true,
+        } satisfies ErrorFrame);
+      }
       try {
         ws.close(WS_CLOSE_CODES.DEVICE_REVOKED, "DEVICE_REVOKED");
       } catch {
@@ -653,9 +675,9 @@ export class UserHubDO extends DurableObject<TetherEnv> {
     this.ctx.storage.sql.exec("DELETE FROM machines WHERE device_id = ?", deviceId);
     logEvent("info", "agent_device_revoked", {
       device_id: deviceId,
-      kicked: sockets.length,
+      kicked,
     });
-    return { kicked: sockets.length };
+    return { kicked };
   }
 
   async listMachines(): Promise<MachineInfo[]> {
@@ -803,9 +825,24 @@ export class UserHubDO extends DurableObject<TetherEnv> {
 
       try {
         ws.send(JSON.stringify(frame));
-      } catch {
+      } catch (err) {
         clearTimeout(timer);
         this.pendingCalls.delete(params.callId);
+        // Quarantine the broken socket so it cannot poison subsequent tool calls or online status.
+        this.markSocketSuperseded(ws);
+        try {
+          ws.close(1011, "send_failed");
+        } catch {
+          // Ignore if already closing/closed
+        }
+        this.handleSocketDisconnect(ws);
+        logEvent("warn", "mcp_tool_send_failed", {
+          call_id: params.callId,
+          device_id: deviceId,
+          machine_name: machineName,
+          ready_state: ws.readyState,
+          error: err instanceof Error ? err.message : String(err),
+        });
         resolve({
           ok: false,
           error: {
@@ -1419,14 +1456,21 @@ export class UserHubDO extends DurableObject<TetherEnv> {
 
     // Disconnect every active Agent socket with 4001 DEVICE_REVOKED.
     const sockets = this.ctx.getWebSockets();
+    let closedSockets = 0;
     for (const ws of sockets) {
+      if (this.isSocketLive(ws)) {
+        closedSockets++;
+      }
       this.failPendingCallsForSocket(ws, ERROR_CODES.DEVICE_REVOKED, "Account deleted");
-      this.safeSendJson(ws, {
-        type: "error",
-        code: ERROR_CODES.DEVICE_REVOKED,
-        message: "Account deleted by user",
-        fatal: true,
-      } satisfies ErrorFrame);
+      this.markSocketSuperseded(ws);
+      if (ws.readyState === WebSocket.OPEN) {
+        this.safeSendJson(ws, {
+          type: "error",
+          code: ERROR_CODES.DEVICE_REVOKED,
+          message: "Account deleted by user",
+          fatal: true,
+        } satisfies ErrorFrame);
+      }
       try {
         ws.close(WS_CLOSE_CODES.DEVICE_REVOKED, "DEVICE_REVOKED");
       } catch {
@@ -1439,7 +1483,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
     this.ctx.storage.sql.exec("DELETE FROM machines");
     this.ctx.storage.sql.exec("DELETE FROM user_settings");
 
-    return { closedSockets: sockets.length };
+    return { closedSockets };
   }
 
   override async webSocketMessage(
@@ -1458,6 +1502,15 @@ export class UserHubDO extends DurableObject<TetherEnv> {
         ws.close(WS_CLOSE_CODES.PROTOCOL_ERROR, "PROTOCOL_ERROR");
       } catch {
         // Ignore
+      }
+      return;
+    }
+
+    if (attachment.superseded) {
+      try {
+        ws.close(WS_CLOSE_CODES.SESSION_SUPERSEDED, "SESSION_SUPERSEDED");
+      } catch {
+        // Ignore if already closed
       }
       return;
     }
@@ -1724,6 +1777,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
 
   private handleSocketDisconnect(ws: WebSocket): void {
     const attachment = ws.deserializeAttachment() as MachineSocketAttachment | null;
+    this.markSocketSuperseded(ws);
     this.failPendingCallsForSocket(
       ws,
       ERROR_CODES.MACHINE_OFFLINE,
@@ -1731,9 +1785,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
     );
 
     if (attachment?.deviceId) {
-      const remaining = this.ctx
-        .getWebSockets(attachment.deviceId)
-        .filter((s) => s !== ws);
+      const remaining = this.getLiveSockets(attachment.deviceId).filter((s) => s !== ws);
       if (remaining.length === 0) {
         const now = new Date().toISOString();
         this.ctx.storage.sql.exec(
@@ -1766,11 +1818,65 @@ export class UserHubDO extends DurableObject<TetherEnv> {
     }
   }
 
+  private isSocketLive(
+    ws: WebSocket,
+    attachment?: MachineSocketAttachment | null,
+  ): boolean {
+    if (ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const att =
+      attachment !== undefined
+        ? attachment
+        : (ws.deserializeAttachment() as MachineSocketAttachment | null);
+    return Boolean(att?.deviceId && !att.superseded);
+  }
+
+  private markSocketSuperseded(ws: WebSocket): void {
+    try {
+      const attachment = ws.deserializeAttachment() as MachineSocketAttachment | null;
+      if (attachment && !attachment.superseded) {
+        ws.serializeAttachment({
+          ...attachment,
+          superseded: true,
+        } satisfies MachineSocketAttachment);
+      }
+    } catch {
+      // Ignore if socket is already closed and cannot serialize attachment
+    }
+  }
+
+  private getLiveSockets(deviceId?: string): WebSocket[] {
+    const sockets = deviceId ? this.ctx.getWebSockets(deviceId) : this.ctx.getWebSockets();
+    return sockets.filter((ws) => this.isSocketLive(ws));
+  }
+
+  private isAttachmentNewer(
+    candidate: MachineSocketAttachment,
+    current: MachineSocketAttachment,
+  ): boolean {
+    const candMs = candidate.connectedAtMs ?? Date.parse(candidate.connectedAt);
+    const currMs = current.connectedAtMs ?? Date.parse(current.connectedAt);
+    if (Number.isFinite(candMs) && Number.isFinite(currMs) && candMs !== currMs) {
+      return candMs > currMs;
+    }
+    const candSeq = candidate.connectedSeq ?? 0;
+    const currSeq = current.connectedSeq ?? 0;
+    if (candSeq !== currSeq) {
+      return candSeq > currSeq;
+    }
+    return candidate.connectedAt > current.connectedAt;
+  }
+
   private getLiveSocketMap(): Map<string, { ws: WebSocket; attachment: MachineSocketAttachment }> {
     const map = new Map<string, { ws: WebSocket; attachment: MachineSocketAttachment }>();
     for (const ws of this.ctx.getWebSockets()) {
       const attachment = ws.deserializeAttachment() as MachineSocketAttachment | null;
-      if (attachment?.deviceId) {
+      if (!this.isSocketLive(ws, attachment) || !attachment) {
+        continue;
+      }
+      const existing = map.get(attachment.deviceId);
+      if (!existing || this.isAttachmentNewer(attachment, existing.attachment)) {
         map.set(attachment.deviceId, { ws, attachment });
       }
     }
