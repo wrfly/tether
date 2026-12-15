@@ -50,8 +50,9 @@ import {
   renderPrivacyPage,
   renderSignInPage,
   renderTermsPage,
+  type DashboardTab,
 } from "./ui";
-import { DEFAULT_AUDIT_LIMIT, MAX_AUDIT_ROWS, type UpdateUserSettingsInput } from "./user-hub";
+import type { UpdateUserSettingsInput } from "./user-hub";
 
 const MAX_DEVICE_NAME_LENGTH = 64;
 
@@ -515,6 +516,7 @@ async function renderAuthenticatedDashboardResponse(
   request: Request,
   env: TetherEnv,
   session: { userId: string; email: string | null; name: string | null },
+  activeTab: DashboardTab = "devices",
 ): Promise<Response> {
   const localeCtx = resolvePageLocale(request, env);
   const { csrfToken, setCookieHeader } = ensureCsrfToken(request, env);
@@ -524,9 +526,8 @@ async function renderAuthenticatedDashboardResponse(
   }
 
   const hub = env.USER_HUB.getByName(session.userId);
-  const [devices, audits, settings] = await Promise.all([
+  const [devices, settings] = await Promise.all([
     getMergedUserDevices(session.userId, env),
-    hub.getAuditLogs(DEFAULT_AUDIT_LIMIT),
     hub.getSettings(),
   ]);
 
@@ -537,8 +538,8 @@ async function renderAuthenticatedDashboardResponse(
       publicOrigin: getPublicOrigin(request, env),
       csrfToken,
       devices,
-      audits,
       settings,
+      activeTab,
       locale: localeCtx.locale,
       toggleHref: localeCtx.toggleHref,
     }),
@@ -548,18 +549,25 @@ async function renderAuthenticatedDashboardResponse(
 }
 
 /**
- * GET /dashboard — Web Device Management Console (or Sign-In page).
+ * GET /dashboard, /dashboard/guide, /dashboard/settings — Multi-page Web Console (or Sign-In page).
  */
 export async function handleDashboardGet(
   request: Request,
   env: TetherEnv,
+  activeTab: DashboardTab = "devices",
 ): Promise<Response> {
   const session = await getAuthenticatedSession(request, env);
   if (!session) {
     const localeCtx = resolvePageLocale(request, env);
+    const nextPath =
+      activeTab === "guide"
+        ? "/dashboard/guide"
+        : activeTab === "settings"
+          ? "/dashboard/settings"
+          : "/dashboard";
     return htmlResponse(
       renderSignInPage({
-        next: "/dashboard",
+        next: nextPath,
         googleEnabled: isGoogleConfigured(env),
         githubEnabled: isGitHubConfigured(env),
         devMode: isDevMode(env),
@@ -571,7 +579,7 @@ export async function handleDashboardGet(
     );
   }
 
-  return renderAuthenticatedDashboardResponse(request, env, session);
+  return renderAuthenticatedDashboardResponse(request, env, session, activeTab);
 }
 
 /**
@@ -711,62 +719,6 @@ export async function handleDeviceDelete(
 
   return Response.json(
     { revoked: true, device_id: deviceId },
-    { headers: { "Cache-Control": "no-store" } },
-  );
-}
-
-/**
- * GET /api/audit?limit=10 — Fetches recent metadata-only audit logs from UserHubDO (default 10, max 50).
- */
-export async function handleAuditGet(
-  request: Request,
-  env: TetherEnv,
-): Promise<Response> {
-  const session = await getAuthenticatedSession(request, env);
-  if (!session) {
-    return Response.json({ error: "unauthorized" }, { status: 401 });
-  }
-
-  const url = new URL(request.url);
-  const rawLimit = Number.parseInt(
-    url.searchParams.get("limit") ?? String(DEFAULT_AUDIT_LIMIT),
-    10,
-  );
-  const limit = Number.isFinite(rawLimit)
-    ? Math.min(Math.max(1, rawLimit), MAX_AUDIT_ROWS)
-    : DEFAULT_AUDIT_LIMIT;
-
-  const entries = await env.USER_HUB.getByName(session.userId).getAuditLogs(limit);
-  return Response.json({ entries }, { headers: { "Cache-Control": "no-store" } });
-}
-
-/**
- * DELETE /api/audit — Clears all stored metadata-only audit logs for the authenticated user.
- */
-export async function handleAuditDelete(
-  request: Request,
-  env: TetherEnv,
-): Promise<Response> {
-  const session = await getAuthenticatedSession(request, env);
-  if (!session) {
-    return Response.json({ error: "unauthorized" }, { status: 401 });
-  }
-
-  const publicOrigin = getPublicOrigin(request, env);
-  const csrfOk = await verifyCsrf(request, publicOrigin, request.headers.get("X-CSRF-Token"));
-  if (!csrfOk) {
-    return Response.json({ error: "invalid_csrf" }, { status: 403 });
-  }
-
-  const { deleted } = await env.USER_HUB.getByName(session.userId).clearAuditLogs();
-
-  logEvent("info", "audit_logs_cleared", {
-    user_id: session.userId,
-    deleted,
-  });
-
-  return Response.json(
-    { cleared: true, deleted },
     { headers: { "Cache-Control": "no-store" } },
   );
 }

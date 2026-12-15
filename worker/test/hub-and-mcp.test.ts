@@ -7,7 +7,6 @@ import {
   HEARTBEAT_PONG_TEXT,
   MAX_WRITE_CONTENT_BYTES,
   WS_CLOSE_CODES,
-  type AuditLogEntry,
   type ErrorFrame,
   type MachineInfo,
   type ToolCallFrame,
@@ -160,14 +159,6 @@ describe("/agent/connect, UserHubDO Hibernation, timeout tool_cancel, and /mcp g
     const timeoutResult = await timeoutCallPromise;
     expect(timeoutResult.ok).toBe(false);
     expect(timeoutResult.error?.code).toBe(ERROR_CODES.TOOL_TIMEOUT);
-
-    const audits = await hub.getAuditLogs(10);
-    const timeoutAudit = audits.find((a) => a.call_id === "call-timeout-test");
-    expect(timeoutAudit).toMatchObject({
-      tool_name: "bash",
-      status: "timeout",
-      error_code: "TOOL_TIMEOUT",
-    });
 
     agent.ws.close(1000, "done");
   });
@@ -479,16 +470,23 @@ describe("/agent/connect, UserHubDO Hibernation, timeout tool_cancel, and /mcp g
     expect(soleJson.result.content[0].text).toBe("from sole online gpu");
 
     // 9. Privacy / Zero-Persistence Assertion:
-    // Inspect EVERY row of UserHubDO SQLite (`machines`, `audit_logs`) & D1 (`users`, `devices`, `device_codes`)
-    // and assert ZERO canary file paths, file contents, or shell outputs were persisted!
+    // Inspect EVERY table of UserHubDO SQLite & D1 (`users`, `devices`, `device_codes`)
+    // and assert ZERO canary file paths, file contents, or shell outputs were persisted,
+    // and confirm no `audit_logs` table exists.
     const userIdA = agentMac.helloAck.user_id;
     const hubA = env.USER_HUB.getByName(userIdA);
 
-    const doDump = await runInDurableObject(hubA, (_instance, state) => {
+    const doSnapshot = await runInDurableObject(hubA, (_instance, state) => {
+      const tables = state.storage.sql
+        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .toArray()
+        .map((r) => r.name);
       const machines = state.storage.sql.exec("SELECT * FROM machines").toArray();
-      const audits = state.storage.sql.exec("SELECT * FROM audit_logs").toArray();
-      return JSON.stringify({ machines, audits });
+      const userSettings = state.storage.sql.exec("SELECT * FROM user_settings").toArray();
+      return { tables, dump: JSON.stringify({ machines, userSettings }) };
     });
+
+    expect(doSnapshot.tables).not.toContain("audit_logs");
 
     const d1Dump = JSON.stringify({
       users: (await env.DB.prepare("SELECT * FROM users").all()).results,
@@ -497,16 +495,13 @@ describe("/agent/connect, UserHubDO Hibernation, timeout tool_cancel, and /mcp g
     });
 
     for (const canary of [CANARY_PATH, CANARY_CONTENT, CANARY_STDOUT]) {
-      expect(doDump).not.toContain(canary);
+      expect(doSnapshot.dump).not.toContain(canary);
       expect(d1Dump).not.toContain(canary);
     }
 
-    // Audit API still returns clean metadata-only entries
+    // /api/audit has been removed
     const auditRes = await oauthA.jar.fetch("/api/audit?limit=20");
-    expect(auditRes.status).toBe(200);
-    const { entries } = await auditRes.json<{ entries: AuditLogEntry[] }>();
-    expect(entries.length).toBeGreaterThanOrEqual(8);
-    expect(entries.some((e) => e.tool_name === "write" && e.status === "ok")).toBe(true);
+    expect(auditRes.status).toBe(404);
 
     agentGpu.ws.close(1000, "done");
   });

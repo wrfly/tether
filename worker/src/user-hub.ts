@@ -19,8 +19,6 @@ import {
   WS_CLOSE_CODES,
   type AgentToolName,
   type ApprovalMode,
-  type AuditLogEntry,
-  type AuditStatus,
   type ErrorCode,
   type ErrorFrame,
   type HelloAckFrame,
@@ -34,8 +32,6 @@ import {
   type UserSettingsPublic,
 } from "./protocol";
 
-export const MAX_AUDIT_ROWS = 50;
-export const DEFAULT_AUDIT_LIMIT = 10;
 const MAX_INCOMING_FRAME_BYTES = 2 * 1024 * 1024; // 2 MiB defensive frame cap
 const MAX_MACHINE_NAME_LENGTH = 64;
 const MAX_META_SHORT_LENGTH = 32;
@@ -78,20 +74,6 @@ interface MachineRow {
   connected_at: string | null;
   last_seen_at: string | null;
   updated_at: string;
-}
-
-interface AuditRow {
-  [key: string]: SqlStorageValue;
-  id: number;
-  call_id: string;
-  device_id: string | null;
-  machine_name: string | null;
-  tool_name: string;
-  status: string;
-  error_code: string | null;
-  duration_ms: number;
-  truncated: number;
-  created_at: string;
 }
 
 interface UserSettingsRow {
@@ -138,17 +120,6 @@ export interface UpsertMachineInput {
   online?: boolean;
   connected_at?: string;
   last_seen_at?: string;
-}
-
-export interface RecordAuditInput {
-  call_id: string;
-  device_id?: string | null;
-  machine_name?: string | null;
-  tool_name: string;
-  status: AuditStatus;
-  error_code?: string | null;
-  duration_ms: number;
-  truncated?: boolean;
 }
 
 export type ToolArgValue = string | number | boolean | null | undefined;
@@ -220,21 +191,8 @@ export class UserHubDO extends DurableObject<TetherEnv> {
         updated_at TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS audit_logs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        call_id TEXT NOT NULL,
-        device_id TEXT,
-        machine_name TEXT,
-        tool_name TEXT NOT NULL,
-        status TEXT NOT NULL CHECK (status IN ('ok', 'error', 'timeout', 'cancelled', 'review_denied', 'review_error')),
-        error_code TEXT,
-        duration_ms INTEGER NOT NULL DEFAULT 0,
-        truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
-        created_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at
-        ON audit_logs(created_at DESC);
+      DROP TABLE IF EXISTS audit_logs;
+      DROP TABLE IF EXISTS audit_logs_v2;
 
       CREATE TABLE IF NOT EXISTS user_settings (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -247,55 +205,6 @@ export class UserHubDO extends DurableObject<TetherEnv> {
         updated_at TEXT NOT NULL
       );
     `);
-
-    // Upgrade existing DO audit_logs tables created before review_denied/review_error statuses existed.
-    const auditTableMeta = this.ctx.storage.sql
-      .exec<{ sql: string | null }>(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'audit_logs'",
-      )
-      .toArray()[0];
-    if (auditTableMeta?.sql && !auditTableMeta.sql.includes("review_denied")) {
-      this.ctx.storage.transactionSync(() => {
-        this.ctx.storage.sql.exec(`
-          DROP TABLE IF EXISTS audit_logs_v2;
-          CREATE TABLE audit_logs_v2 (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            call_id TEXT NOT NULL,
-            device_id TEXT,
-            machine_name TEXT,
-            tool_name TEXT NOT NULL,
-            status TEXT NOT NULL CHECK (status IN ('ok', 'error', 'timeout', 'cancelled', 'review_denied', 'review_error')),
-            error_code TEXT,
-            duration_ms INTEGER NOT NULL DEFAULT 0,
-            truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
-            created_at TEXT NOT NULL
-          );
-          INSERT INTO audit_logs_v2 (
-            id, call_id, device_id, machine_name, tool_name, status,
-            error_code, duration_ms, truncated, created_at
-          )
-          SELECT
-            id, call_id, device_id, machine_name, tool_name, status,
-            error_code, duration_ms, truncated, created_at
-          FROM audit_logs;
-          DROP TABLE audit_logs;
-          ALTER TABLE audit_logs_v2 RENAME TO audit_logs;
-          CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at
-            ON audit_logs(created_at DESC);
-        `);
-      });
-    }
-
-    this.pruneAuditLogs();
-  }
-
-  private pruneAuditLogs(): void {
-    this.ctx.storage.sql.exec(
-      `DELETE FROM audit_logs WHERE id NOT IN (
-        SELECT id FROM audit_logs ORDER BY id DESC LIMIT ?
-      )`,
-      MAX_AUDIT_ROWS,
-    );
   }
 
   /**
@@ -557,12 +466,13 @@ export class UserHubDO extends DurableObject<TetherEnv> {
     if (params.tool === "list_machines") {
       const machines = await this.listMachines();
       const durationMs = Date.now() - startedAt;
-      await this.recordAudit({
+      logEvent("info", "mcp_tool_invoked", {
         call_id: params.callId,
         device_id: null,
         machine_name: null,
-        tool_name: "list_machines",
+        tool: "list_machines",
         status: "ok",
+        error_code: null,
         duration_ms: durationMs,
         truncated: false,
       });
@@ -591,11 +501,11 @@ export class UserHubDO extends DurableObject<TetherEnv> {
     const resolved = this.resolveTargetMachine(requestedMachine);
     if (!resolved.ok) {
       const durationMs = Date.now() - startedAt;
-      await this.recordAudit({
+      logEvent("warn", "mcp_tool_invoked", {
         call_id: params.callId,
         device_id: resolved.deviceId ?? null,
         machine_name: resolved.machineName ?? requestedMachine ?? null,
-        tool_name: params.tool,
+        tool: params.tool,
         status: "error",
         error_code: resolved.error.code,
         duration_ms: durationMs,
@@ -679,8 +589,8 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       }
     });
 
-    // Metadata-only audit log (NEVER stores args, paths, file contents, or command output).
-    const auditStatus: AuditStatus = result.ok
+    // Metadata-only runtime log to Cloudflare Workers Logs (NEVER logs args, paths, file contents, or command output).
+    const callStatus = result.ok
       ? "ok"
       : result.error?.code === ERROR_CODES.TOOL_TIMEOUT
         ? "timeout"
@@ -688,70 +598,18 @@ export class UserHubDO extends DurableObject<TetherEnv> {
           ? "cancelled"
           : "error";
 
-    await this.recordAudit({
+    logEvent(result.ok ? "info" : "warn", "mcp_tool_invoked", {
       call_id: params.callId,
       device_id: deviceId,
       machine_name: machineName,
-      tool_name: params.tool,
-      status: auditStatus,
+      tool: params.tool,
+      status: callStatus,
       error_code: result.ok ? null : (result.error?.code ?? ERROR_CODES.INTERNAL_ERROR),
-      duration_ms: result.durationMs,
+      duration_ms: Math.max(0, Math.round(result.durationMs)),
       truncated: Boolean(result.truncated),
     });
 
     return result;
-  }
-
-  async recordAudit(input: RecordAuditInput): Promise<void> {
-    const now = new Date().toISOString();
-    this.ctx.storage.sql.exec(
-      `INSERT INTO audit_logs (
-        call_id, device_id, machine_name, tool_name, status,
-        error_code, duration_ms, truncated, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      input.call_id,
-      input.device_id ?? null,
-      input.machine_name ?? null,
-      input.tool_name,
-      input.status,
-      input.error_code ?? null,
-      Math.max(0, Math.round(input.duration_ms)),
-      input.truncated ? 1 : 0,
-      now,
-    );
-
-    this.pruneAuditLogs();
-  }
-
-  async getAuditLogs(limit = DEFAULT_AUDIT_LIMIT): Promise<AuditLogEntry[]> {
-    const capped = Math.min(Math.max(1, Math.floor(limit)), MAX_AUDIT_ROWS);
-    const rows = this.ctx.storage.sql
-      .exec<AuditRow>("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", capped)
-      .toArray();
-
-    return rows.map((row) => ({
-      id: row.id,
-      call_id: row.call_id,
-      device_id: row.device_id,
-      machine_name: row.machine_name,
-      tool_name: row.tool_name,
-      status: row.status as AuditStatus,
-      error_code: row.error_code,
-      duration_ms: row.duration_ms,
-      truncated: row.truncated === 1,
-      created_at: row.created_at,
-    }));
-  }
-
-  async clearAuditLogs(): Promise<{ deleted: number }> {
-    const countRow = this.ctx.storage.sql
-      .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM audit_logs")
-      .one();
-    const deleted = Number(countRow?.cnt ?? 0);
-    if (deleted > 0) {
-      this.ctx.storage.sql.exec("DELETE FROM audit_logs");
-    }
-    return { deleted };
   }
 
   private getSettingsRow(): UserSettingsRow | undefined {

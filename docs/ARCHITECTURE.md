@@ -17,7 +17,7 @@ All wire formats, tool schemas, error codes, and database schemas referenced her
 | **Cloud Runtime** | **Cloudflare Workers + Durable Objects (SQLite + WebSocket Hibernation) + D1 + KV** | Global edge TLS termination, zero ops, near-zero idle cost for long-lived WebSockets. |
 | **Local Agent** | **Single static Go binary (`tether`)** | Trivial distribution across macOS, Linux, and headless servers; low memory footprint. |
 | **Identity** | **Google OAuth + GitHub OAuth** upstream login | Matches Gemini users and developers; eliminates password storage/reset surface. |
-| **Data Privacy** | **In-memory relay only**; metadata-only audit log | Sensitive source code, secrets, and shell outputs never touch cloud persistent storage. |
+| **Data Privacy** | **In-memory relay only**; no persisted tool invocation logs | Sensitive source code, secrets, shell outputs, and tool call histories never touch cloud persistent storage. |
 
 ---
 
@@ -40,7 +40,7 @@ Deployed as a single Cloudflare Worker (`tether-gateway`) with four bindings:
    - Hosts all active Agent WebSocket connections for that user using the **WebSocket Hibernation API**.
    - Routes MCP tool calls from `/mcp` to the target machine's WebSocket and correlates `call_id` responses.
    - Answers `list_machines` directly from its live WebSocket set + SQLite `machines` table without waking idle Agents.
-   - Stores per-user machine state (`machines`), per-user approval/reviewer settings (`user_settings` with AES-256-GCM encrypted BYOK Gemini API key), and metadata-only `audit_logs` in DO SQLite.
+   - Stores per-user machine state (`machines`) and per-user approval/reviewer settings (`user_settings` with AES-256-GCM encrypted BYOK Gemini API key) in DO SQLite; does not persist tool invocation logs.
 4. **Secrets & Vars**:
    - Secrets (`wrangler secret put`): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `SESSION_SECRET`.
    - Non-secret `vars`: `GATEWAY_PUBLIC_URL` (optional override; falls back to request origin).
@@ -85,8 +85,8 @@ Gemini                Gateway Worker              UserHubDO (userId)            
   │                         │                             │                             │    Truncate <= 64KiB
   │                         │                             │ 8. Send WSS tool_result     │
   │                         │                             │◄────────────────────────────┤
-  │                         │                             │ 9. Insert metadata-only     │
-  │                         │                             │    row into audit_logs      │
+  │                         │                             │ 9. Emit metadata-only       │
+  │                         │                             │    logEvent (Workers Logs)  │
   │                         │ 10. Return ToolCallResult   │                             │
   │                         │◄────────────────────────────┤                             │
   │ 11. HTTP 200 JSON-RPC   │                             │                             │
@@ -130,7 +130,7 @@ The Worker wraps its root handler in `new OAuthProvider<Env>({ ... })`:
 
 - `apiRoute: "/mcp"`
 - `apiHandler`: MCP Streamable HTTP handler (receives verified user identity via `ctx.props`: `{ userId, email, name, provider }`).
-- `defaultHandler`: Control plane & UI handler (`/authorize`, `/auth/google/*`, `/auth/github/*`, `/oauth/login/{google|github}`, `/oauth/callback/{google|github}`, `/agent/connect`, `/api/device/*`, `/device`, `/device/decision`, `/`, `/dashboard`, `/api/devices/*`, `/api/audit`, `/health`).
+- `defaultHandler`: Control plane & UI handler (`/authorize`, `/auth/google/*`, `/auth/github/*`, `/oauth/login/{google|github}`, `/oauth/callback/{google|github}`, `/agent/connect`, `/api/device/*`, `/device`, `/device/decision`, `/`, `/dashboard`, `/dashboard/guide`, `/dashboard/settings`, `/api/devices/*`, `/api/settings*`, `/health`).
 - `authorizeEndpoint: "/authorize"`
 - `tokenEndpoint: "/oauth/token"`
 - `clientRegistrationEndpoint: "/oauth/register"` (Dynamic Client Registration, RFC 7591)
@@ -171,7 +171,7 @@ Uses an RFC 8628-inspired flow so headless servers and terminals never paste sec
 
 ### 4.4 Web Session Cookies & CSRF
 
-- Web dashboard (`/`, `/dashboard`, `/device`, `/api/devices/*`, `/api/audit`) uses an `HttpOnly; Secure; SameSite=Lax` cookie signed with HMAC-SHA256 (`SESSION_SECRET`) containing `{ userId, exp, sid }`.
+- Web dashboard (`/`, `/dashboard`, `/dashboard/guide`, `/dashboard/settings`, `/device`, `/api/devices/*`, `/api/settings*`) uses an `HttpOnly; Secure; SameSite=Lax` cookie signed with HMAC-SHA256 (`SESSION_SECRET`) containing `{ userId, exp, sid }`.
 - State-changing browser requests (`POST /device`, `POST /device/decision`, `PATCH /api/devices/:id`, `DELETE /api/devices/:id`) verify `Origin` matches the Worker origin and check a double-submit / synchronizer CSRF token.
 
 ---
@@ -245,7 +245,7 @@ If the same `device_id` reconnects while an older stale WebSocket is still attac
 | **Prompt Injection forcing silent destructive action** | By default (`strict`), all mutating/execution tools (`write`, `edit`, `bash`) declare `readOnlyHint: false, destructiveHint: true` and require a visible `reason` + explicit `path`/`command`, forcing Gemini's native confirmation dialog. Users who switch to `balanced` or `auto` can enable the independent Fail-Closed BYOK Gemini AI Auto-Reviewer (`worker/src/reviewer.ts`), which isolates untrusted tool arguments in `<untrusted_tool_call>` blocks and rejects on any deny verdict, timeout, HTTP error, or malformed JSON before reaching the Agent. |
 | **Stored BYOK Gemini API key exposure** | User-provided Gemini API keys are encrypted before SQLite storage with AES-256-GCM (256-bit key derived from `SESSION_SECRET` via HKDF-SHA256, fresh 96-bit IV per save, AAD bound to the per-user DO ID), never echoed in API responses or HTML, sent strictly via the `x-goog-api-key` header (never URL query), and redacted from error diagnostics. |
 | **Path traversal / symlink escape outside `--dir`** | Agent resolves `--dir` at startup via `filepath.EvalSymlinks`. Every target path is joined/resolved, canonicalized with `EvalSymlinks` (walking up to the nearest existing ancestor for not-yet-created paths in `write`), and verified with `filepath.Rel(root, target)` ensuring no `..` prefix. |
-| **Cloud data breach exposing user code / shell output** | Cloud gateway performs in-memory relay only. Worker logs are structured JSON containing request metadata only (never tool arguments or results). DO SQLite `audit_logs` stores only timestamps, machine/tool names, status, error code, duration, and truncated flag. |
+| **Cloud data breach exposing user code / shell output** | Cloud gateway performs in-memory relay only and persists zero tool invocation logs. Worker logs are structured JSON containing operational metadata only (never tool arguments, paths, file contents, or results). |
 | **Stolen or leaked device token** | Per-machine 256-bit random tokens; D1 stores only `SHA-256` hash (`crypto.subtle.digest`); constant-time comparisons for secrets; instant per-device revocation closes active WSS immediately. |
 | **Memory exhaustion / Context flooding** | Agent enforces `65536`-byte UTF-8-safe output truncation on every tool and a `1 MiB` max write payload; Gateway validates frame sizes before parsing. |
 | **Zombie / runaway shell processes** | Agent starts `bash` commands in their own process group (`Setpgid: true` on Unix), enforces `max_runtime_sec` (default 300s, max 1800s), kills the entire process group (`-pgid`) on cancel/timeout/shutdown, and caps concurrent background jobs (default 16). |

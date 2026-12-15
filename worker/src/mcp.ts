@@ -278,16 +278,6 @@ async function handleSingleRpcMessage(
             const msg = reviewerCfg.decrypt_error
               ? "AI auto-reviewer could not decrypt your stored Gemini API key. Please re-save your API key in the Tether console."
               : "AI auto-reviewer is enabled, but no Gemini API key is configured. Please configure your Gemini API key in the Tether console.";
-            await hub.recordAudit({
-              call_id: callId,
-              device_id: null,
-              machine_name: null,
-              tool_name: params.name,
-              status: "review_error",
-              error_code: ERROR_CODES.REVIEW_ERROR,
-              duration_ms: 0,
-              truncated: false,
-            });
             logEvent("warn", "ai_reviewer_blocked", {
               user_id: userId,
               call_id: callId,
@@ -307,16 +297,6 @@ async function handleSingleRpcMessage(
           });
 
           if (!review.allowed) {
-            await hub.recordAudit({
-              call_id: callId,
-              device_id: null,
-              machine_name: null,
-              tool_name: params.name,
-              status: review.status,
-              error_code: review.errorCode,
-              duration_ms: review.durationMs,
-              truncated: false,
-            });
             logEvent("warn", "ai_reviewer_blocked", {
               user_id: userId,
               call_id: callId,

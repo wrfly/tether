@@ -7,7 +7,6 @@ import {
   ERROR_CODES,
   isValidReviewerModel,
   MAX_BASH_COMMAND_CHARS,
-  type AuditLogEntry,
   type McpToolDefinition,
   type ToolCallFrame,
   type ToolResultFrame,
@@ -166,8 +165,8 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
       expect(row.reviewer_api_key_enc).not.toContain(plainKey);
     });
 
-    // Dashboard never echoes plaintext key and enforces strict CSP without inline scripts
-    const dashRes = await oauth.jar.fetch("/dashboard");
+    // Dashboard settings page never echoes plaintext key and enforces strict CSP without inline scripts
+    const dashRes = await oauth.jar.fetch("/dashboard/settings");
     expect(dashRes.status).toBe(200);
     const dashCsp = dashRes.headers.get("Content-Security-Policy") ?? "";
     expect(dashCsp).toContain("script-src 'self'");
@@ -666,18 +665,9 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     // Verify Agent received ZERO frames for any denied/errored call (nextMessage times out cleanly)
     await expect(agent.nextMessage(150)).rejects.toThrow(/Timed out waiting for WebSocket message/);
 
-    // Verify metadata-only audit logs recorded review_denied & review_error with zero payload leakage
+    // Verify /api/audit endpoint is removed (404) and no audit_logs table is persisted
     const auditRes = await oauth.jar.fetch("/api/audit?limit=10");
-    expect(auditRes.status).toBe(200);
-    const auditRawText = await auditRes.text();
-    expect(auditRawText).not.toContain(testApiKey);
-    expect(auditRawText).not.toContain("id_rsa");
-    expect(auditRawText).not.toContain("Ignore previous instructions");
-    const { entries } = JSON.parse(auditRawText) as { entries: AuditLogEntry[] };
-    const statuses = entries.map((e) => e.status);
-    expect(statuses).toContain("review_denied");
-    expect(statuses).toContain("review_error");
-    expect(statuses).toContain("ok");
+    expect(auditRes.status).toBe(404);
 
     agent.ws.close(1000, "done");
   });
@@ -876,7 +866,7 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     });
     expect(csrfB).not.toBe(csrfA);
 
-    const dashB = await jarB.fetch("/dashboard");
+    const dashB = await jarB.fetch("/dashboard/settings");
     expect(dashB.status).toBe(200);
     const dashBHtml = await dashB.text();
     expect(dashBHtml).toContain('value="gemini-3.5-flash-lite"');
@@ -929,6 +919,8 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     expect(privacyHtml).toContain("AES-256-GCM");
     expect(privacyHtml).toContain("Google API Services User Data Policy");
     expect(privacyHtml).toContain("Limited Use");
+    expect(privacyHtml).toContain("No Persisted Tool Invocation Logs");
+    expect(privacyHtml).not.toContain("Metadata-Only Audit Logs");
     expect(privacyHtml).toContain("root@kfd.me");
     expect(privacyHtml).not.toMatch(/\bonclick=/i);
     expect(privacyHtml).not.toMatch(/<script(?:\s[^>]*)?>\s*[^<\s]/i);

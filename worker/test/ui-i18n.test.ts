@@ -51,13 +51,15 @@ function assertHeaderAndFooterLayout(html: string): void {
   expect(footer).toContain('href="/privacy"');
   expect(footer).toContain('href="/terms"');
 
-  // Favicon links use the new optimized brand assets
+  // Favicon & Apple Touch Icon links use valid icons across every HTML page
+  expect(html).toContain('<link rel="icon" href="/favicon.ico" sizes="any" type="image/x-icon" />');
+  expect(html).toContain('<link rel="shortcut icon" href="/favicon.ico" type="image/x-icon" />');
   expect(html).toContain('<link rel="icon" type="image/png" sizes="128x128" href="/assets/logo.png" />');
-  expect(html).toContain('<link rel="shortcut icon" href="/favicon.ico" />');
+  expect(html).toContain('<link rel="apple-touch-icon" sizes="128x128" href="/apple-touch-icon.png" />');
 }
 
 describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
-  it("serves real optimized logo/favicon binary images and external site.js with strict headers", async () => {
+  it("serves real optimized logo/favicon/apple-touch-icon binary images for GET and HEAD with strict headers", async () => {
     const jpgRes = await exports.default.fetch(`${TEST_ORIGIN}/assets/logo.jpg`);
     expect(jpgRes.status).toBe(200);
     expect(jpgRes.headers.get("Content-Type")).toBe("image/jpeg");
@@ -67,15 +69,31 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
     expect(jpgBytes.byteLength).toBeGreaterThan(1000);
     expect(jpgBytes.byteLength).toBeLessThan(30_000);
     expect(Array.from(jpgBytes.slice(0, 3))).toEqual([0xff, 0xd8, 0xff]);
+    expect(jpgRes.headers.get("Content-Length")).toBe(String(jpgBytes.byteLength));
 
-    const pngRes = await exports.default.fetch(`${TEST_ORIGIN}/assets/logo.png`);
-    expect(pngRes.status).toBe(200);
-    expect(pngRes.headers.get("Content-Type")).toBe("image/png");
-    expect(pngRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
-    expect(pngRes.headers.get("Cache-Control")).toContain("max-age=86400");
-    const pngBytes = new Uint8Array(await pngRes.arrayBuffer());
-    expect(pngBytes.byteLength).toBeGreaterThan(1000);
-    expect(Array.from(pngBytes.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+    const jpgHead = await exports.default.fetch(`${TEST_ORIGIN}/assets/logo.jpg`, { method: "HEAD" });
+    expect(jpgHead.status).toBe(200);
+    expect(jpgHead.headers.get("Content-Type")).toBe("image/jpeg");
+    expect(jpgHead.headers.get("Content-Length")).toBe(String(jpgBytes.byteLength));
+    expect((await jpgHead.arrayBuffer()).byteLength).toBe(0);
+
+    for (const pngPath of ["/assets/logo.png", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"]) {
+      const pngRes = await exports.default.fetch(`${TEST_ORIGIN}${pngPath}`);
+      expect(pngRes.status).toBe(200);
+      expect(pngRes.headers.get("Content-Type")).toBe("image/png");
+      expect(pngRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(pngRes.headers.get("Cache-Control")).toContain("max-age=86400");
+      const pngBytes = new Uint8Array(await pngRes.arrayBuffer());
+      expect(pngBytes.byteLength).toBeGreaterThan(1000);
+      expect(Array.from(pngBytes.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+      expect(pngRes.headers.get("Content-Length")).toBe(String(pngBytes.byteLength));
+
+      const pngHead = await exports.default.fetch(`${TEST_ORIGIN}${pngPath}`, { method: "HEAD" });
+      expect(pngHead.status).toBe(200);
+      expect(pngHead.headers.get("Content-Type")).toBe("image/png");
+      expect(pngHead.headers.get("Content-Length")).toBe(String(pngBytes.byteLength));
+      expect((await pngHead.arrayBuffer()).byteLength).toBe(0);
+    }
 
     const icoRes = await exports.default.fetch(`${TEST_ORIGIN}/favicon.ico`);
     expect(icoRes.status).toBe(200);
@@ -85,6 +103,18 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
     const icoBytes = new Uint8Array(await icoRes.arrayBuffer());
     expect(icoBytes.byteLength).toBeGreaterThan(500);
     expect(Array.from(icoBytes.slice(0, 4))).toEqual([0x00, 0x00, 0x01, 0x00]);
+    expect(icoRes.headers.get("Content-Length")).toBe(String(icoBytes.byteLength));
+
+    const icoHead = await exports.default.fetch(`${TEST_ORIGIN}/favicon.ico`, { method: "HEAD" });
+    expect(icoHead.status).toBe(200);
+    expect(icoHead.headers.get("Content-Type")).toBe("image/x-icon");
+    expect(icoHead.headers.get("Cache-Control")).toContain("max-age=86400");
+    expect(icoHead.headers.get("Content-Length")).toBe(String(icoBytes.byteLength));
+    expect((await icoHead.arrayBuffer()).byteLength).toBe(0);
+
+    const icoPost = await exports.default.fetch(`${TEST_ORIGIN}/favicon.ico`, { method: "POST" });
+    expect(icoPost.status).toBe(405);
+    expect(icoPost.headers.get("Allow")).toBe("GET, HEAD");
 
     const siteJsRes = await exports.default.fetch(`${TEST_ORIGIN}/assets/site.js`);
     expect(siteJsRes.status).toBe(200);
@@ -93,6 +123,10 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
     const siteJs = await siteJsRes.text();
     expect(siteJs).toContain('a[data-action="toggle-lang"]');
     expect(siteJs).toContain(`${LANG_COOKIE_NAME}=`);
+
+    const siteJsHead = await exports.default.fetch(`${TEST_ORIGIN}/assets/site.js`, { method: "HEAD" });
+    expect(siteJsHead.status).toBe(200);
+    expect((await siteJsHead.arrayBuffer()).byteLength).toBe(0);
   });
 
   it("places GitHub + bilingual switcher in top-right nav and keeps privacy/terms strictly in footer across public pages", async () => {
@@ -149,6 +183,8 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
     assertStrictCspAndNoInlineScript(zhPrivacyRes, zhPrivacyHtml);
     assertHeaderAndFooterLayout(zhPrivacyHtml);
     expect(zhPrivacyHtml).toContain("<h1>隐私政策</h1>");
+    expect(zhPrivacyHtml).toContain("不持久化工具调用日志");
+    expect(zhPrivacyHtml).not.toContain("仅含元数据的审计日志");
     expect(zhPrivacyHtml).toContain("Google API Services User Data Policy");
 
     const zhTermsRes = await exports.default.fetch(`${TEST_ORIGIN}/terms`, {
@@ -189,7 +225,17 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
     expect(overrideCookies.some((c) => c.startsWith(`${LANG_COOKIE_NAME}=en;`))).toBe(true);
   });
 
-  it("renders bilingual Console (/dashboard) and Device page (/device) with brand logo, GitHub link, and footer legal links", async () => {
+  it("renders multi-page bilingual Console (/dashboard, /dashboard/guide, /dashboard/settings) with one-click copy and Device page (/device)", async () => {
+    // Unauthenticated visits to subpages render Sign-In preserving `next`
+    for (const subPath of ["/dashboard", "/dashboard/guide", "/dashboard/settings"]) {
+      const unauthRes = await exports.default.fetch(`${TEST_ORIGIN}${subPath}`);
+      expect(unauthRes.status).toBe(200);
+      const unauthHtml = await unauthRes.text();
+      assertStrictCspAndNoInlineScript(unauthRes, unauthHtml);
+      assertHeaderAndFooterLayout(unauthHtml);
+      expect(unauthHtml).toContain(`next=${encodeURIComponent(subPath)}`);
+    }
+
     const jar = new CookieJar();
     await signInWithMockGoogle(jar, {
       sub: "ui-i18n-user",
@@ -198,7 +244,7 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
     });
     await provisionDevice(jar, "dev-macbook");
 
-    // Dashboard in Chinese via ?lang=zh
+    // 1. /dashboard (Devices) in Chinese via ?lang=zh
     const zhDashRes = await jar.fetch("/dashboard?lang=zh");
     expect(zhDashRes.status).toBe(200);
     const zhDashHtml = await zhDashRes.text();
@@ -206,12 +252,45 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
     assertHeaderAndFooterLayout(zhDashHtml);
     expect(zhDashHtml).toContain('<html lang="zh-CN">');
     expect(zhDashHtml).toContain("Tether 控制台");
-    expect(zhDashHtml).toContain("审批模式与 AI 自动审查");
+    expect(zhDashHtml).toContain('href="/dashboard" aria-current="page"');
+    expect(zhDashHtml).toContain('href="/dashboard/guide"');
+    expect(zhDashHtml).toContain('href="/dashboard/settings"');
+    expect(zhDashHtml).toContain(`data-copy-text="${TEST_ORIGIN}/mcp"`);
+    expect(zhDashHtml).toContain(`data-copy-text="tether login --gateway ${TEST_ORIGIN}"`);
+    expect(zhDashHtml).toContain('data-action="copy-text"');
     expect(zhDashHtml).toContain("已绑定设备（1）");
     expect(zhDashHtml).toContain("dev-macbook");
+    expect(zhDashHtml).not.toContain("审批模式与 AI 自动审查");
+    expect(zhDashHtml).not.toContain("近期审计日志");
     expect(zhDashHtml).toContain('<script src="/assets/dashboard.js" defer></script>');
 
-    // Cookie persisted by jar -> /device renders in Chinese automatically
+    // 2. /dashboard/guide (Setup Guide) inherits zh cookie and provides copy boxes for MCP, login, up, service
+    const zhGuideRes = await jar.fetch("/dashboard/guide");
+    expect(zhGuideRes.status).toBe(200);
+    const zhGuideHtml = await zhGuideRes.text();
+    assertStrictCspAndNoInlineScript(zhGuideRes, zhGuideHtml);
+    assertHeaderAndFooterLayout(zhGuideHtml);
+    expect(zhGuideHtml).toContain('<html lang="zh-CN">');
+    expect(zhGuideHtml).toContain('href="/dashboard/guide" aria-current="page"');
+    expect(zhGuideHtml).toContain("Tether 使用教程");
+    expect(zhGuideHtml).toContain(`data-copy-text="${TEST_ORIGIN}/mcp"`);
+    expect(zhGuideHtml).toContain(`data-copy-text="tether login --gateway ${TEST_ORIGIN}"`);
+    expect(zhGuideHtml).toContain('data-copy-text="tether up --dir ./your-project"');
+    expect(zhGuideHtml).toContain('data-copy-text="tether service install --dir ./your-project"');
+
+    // 3. /dashboard/settings (Personal Settings) inherits zh cookie and shows Approval & AI Reviewer form
+    const zhSettingsRes = await jar.fetch("/dashboard/settings");
+    expect(zhSettingsRes.status).toBe(200);
+    const zhSettingsHtml = await zhSettingsRes.text();
+    assertStrictCspAndNoInlineScript(zhSettingsRes, zhSettingsHtml);
+    assertHeaderAndFooterLayout(zhSettingsHtml);
+    expect(zhSettingsHtml).toContain('<html lang="zh-CN">');
+    expect(zhSettingsHtml).toContain('href="/dashboard/settings" aria-current="page"');
+    expect(zhSettingsHtml).toContain("审批模式与 AI 自动审查");
+    expect(zhSettingsHtml).toContain("隐私与零持久化保证");
+    expect(zhSettingsHtml).not.toContain("近期审计日志");
+
+    // 4. /device renders in Chinese automatically
     const zhDeviceRes = await jar.fetch("/device");
     expect(zhDeviceRes.status).toBe(200);
     const zhDeviceHtml = await zhDeviceRes.text();
@@ -219,7 +298,7 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
     assertHeaderAndFooterLayout(zhDeviceHtml);
     expect(zhDeviceHtml).toContain("<h1>绑定本地设备</h1>");
 
-    // Switch back to English via ?lang=en
+    // 5. Switch back to English via ?lang=en across all 3 dashboard pages
     const enDashRes = await jar.fetch("/dashboard?lang=en");
     expect(enDashRes.status).toBe(200);
     const enDashHtml = await enDashRes.text();
@@ -227,6 +306,34 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
     assertHeaderAndFooterLayout(enDashHtml);
     expect(enDashHtml).toContain('<html lang="en">');
     expect(enDashHtml).toContain("Tether Console");
-    expect(enDashHtml).toContain("Approval &amp; AI Auto-Reviewer");
+    expect(enDashHtml).toContain("Quick Connect (Click to Copy)");
+    expect(enDashHtml).toContain("Linked Machines (1)");
+
+    const enGuideRes = await jar.fetch("/dashboard/guide");
+    expect(enGuideRes.status).toBe(200);
+    const enGuideHtml = await enGuideRes.text();
+    assertStrictCspAndNoInlineScript(enGuideRes, enGuideHtml);
+    assertHeaderAndFooterLayout(enGuideHtml);
+    expect(enGuideHtml).toContain("Tether Setup Guide");
+    expect(enGuideHtml).toContain("Add MCP Endpoint in Gemini");
+
+    const enSettingsRes = await jar.fetch("/dashboard/settings");
+    expect(enSettingsRes.status).toBe(200);
+    const enSettingsHtml = await enSettingsRes.text();
+    assertStrictCspAndNoInlineScript(enSettingsRes, enSettingsHtml);
+    assertHeaderAndFooterLayout(enSettingsHtml);
+    expect(enSettingsHtml).toContain("Approval &amp; AI Auto-Reviewer");
+    expect(enSettingsHtml).toContain("Privacy &amp; Zero-Persistence Guarantee");
+
+    // 6. Verify dashboard.js supports clipboard API + execCommand fallback + Copied / 已复制 feedback
+    const dashJsRes = await exports.default.fetch(`${TEST_ORIGIN}/assets/dashboard.js`);
+    expect(dashJsRes.status).toBe(200);
+    const dashJs = await dashJsRes.text();
+    expect(dashJs).toContain("navigator.clipboard.writeText");
+    expect(dashJs).toContain("execCommand('copy')");
+    expect(dashJs).toContain("data-copy-box");
+    expect(dashJs).toContain("copy-text");
+    expect(dashJs).toContain("已复制");
+    expect(dashJs).toContain("Copied");
   });
 });

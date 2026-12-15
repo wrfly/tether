@@ -21,7 +21,7 @@ Connect your laptop, workstation, or headless Linux server to Gemini without con
 │  │ - workers-oauth-provider     │◄─►│ - WebSocket Hibernation        │  │
 │  │ - Google & GitHub login      │   │ - Auto ping/pong (zero wake)   │  │
 │  │ - CLI Device Flow (/device)  │   │ - Multi-machine MCP routing    │  │
-│  │ - KV (OAuth) + D1 (devices)  │   │ - Metadata-only audit log      │  │
+│  │ - KV (OAuth) + D1 (devices)  │   │ - User settings (BYOK AES-GCM) │  │
 │  └──────────────────────────────┘   └───────────────▲────────────────┘  │
 └─────────────────────────────────────────────────────┼───────────────────┘
                                                       │ Outbound WSS
@@ -157,7 +157,7 @@ make check
 ## Privacy & Security Boundaries
 
 1. **In-Memory Relay Only**: The Cloudflare gateway relays MCP tool arguments and results strictly in memory over TLS. File contents, diffs, command inputs, and command outputs are **never persisted** to D1, KV, R2, Durable Object storage, or Worker logs.
-2. **Metadata-Only Audit Trail**: `UserHubDO` SQLite records only operational metadata (`call_id`, `device_id`, `machine_name`, `tool_name`, `status`, `error_code`, `duration_ms`, `truncated`, `created_at`).
+2. **No Persisted Tool Invocation Logs**: The gateway does not persist any tool invocation history or audit logs in D1 or Durable Object SQLite; only transient metadata-only structured events (`call_id`, `device_id`, `machine_name`, `tool`, `status`, `error_code`, `duration_ms`, `truncated`) are emitted to Cloudflare Workers Logs for troubleshooting.
 3. **Local `--dir` Hard Guardrail**: Every filesystem path and `bash` working directory is canonicalized via `filepath.EvalSymlinks` (including parent resolution for new files) and verified to stay strictly inside the `--dir` root. Pass `--dir /` explicitly only if you intentionally want full-filesystem access.
 4. **64 KiB Output Cap**: All tool outputs are UTF-8 safely truncated at `65536` bytes on the Agent before transmission to prevent memory spikes or context flooding.
 5. **Per-Device Tokens & Instant Revocation**: Each machine receives its own random token; only its `SHA-256` hash is stored in D1. Revoking a machine in the web dashboard immediately marks it revoked in D1 and closes its active WebSocket inside `UserHubDO`.

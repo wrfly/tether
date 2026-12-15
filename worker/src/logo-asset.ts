@@ -18,41 +18,41 @@ function decodeBase64(b64: string): Uint8Array {
   return bytes;
 }
 
-function iconHeaders(contentType: string): HeadersInit {
+function iconHeaders(contentType: string, byteLength: number): HeadersInit {
   return {
     "Content-Type": contentType,
+    "Content-Length": String(byteLength),
     "Cache-Control": "public, max-age=86400",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "same-origin",
   };
 }
 
-export function logoJpgResponse(): Response {
+function binaryAssetResponse(bytes: Uint8Array, contentType: string, method = "GET"): Response {
+  const headers = iconHeaders(contentType, bytes.byteLength);
+  return new Response(method === "HEAD" ? null : bytes, {
+    status: 200,
+    headers,
+  });
+}
+
+export function logoJpgResponse(method = "GET"): Response {
   if (!cachedLogoJpg) {
     cachedLogoJpg = decodeBase64(LOGO_JPG_BASE64);
   }
-  return new Response(cachedLogoJpg, {
-    status: 200,
-    headers: iconHeaders("image/jpeg"),
-  });
+  return binaryAssetResponse(cachedLogoJpg, "image/jpeg", method);
 }
 
-export function logoPngResponse(): Response {
+export function logoPngResponse(method = "GET"): Response {
   if (!cachedLogoPng) {
     cachedLogoPng = decodeBase64(LOGO_PNG_BASE64);
   }
-  return new Response(cachedLogoPng, {
-    status: 200,
-    headers: iconHeaders("image/png"),
-  });
+  return binaryAssetResponse(cachedLogoPng, "image/png", method);
 }
 
-export function faviconIcoResponse(): Response {
+export function faviconIcoResponse(method = "GET"): Response {
   if (!cachedFaviconIco) {
     cachedFaviconIco = decodeBase64(FAVICON_ICO_BASE64);
   }
-  return new Response(cachedFaviconIco, {
-    status: 200,
-    headers: iconHeaders("image/x-icon"),
-  });
+  return binaryAssetResponse(cachedFaviconIco, "image/x-icon", method);
 }

@@ -87,14 +87,6 @@ export type BashJobStatus =
   | "cancelled"
   | "timed_out";
 
-export type AuditStatus =
-  | "ok"
-  | "error"
-  | "timeout"
-  | "cancelled"
-  | "review_denied"
-  | "review_error";
-
 export const APPROVAL_MODES = ["strict", "balanced", "auto"] as const;
 export type ApprovalMode = (typeof APPROVAL_MODES)[number];
 export const DEFAULT_APPROVAL_MODE: ApprovalMode = "strict";
@@ -148,19 +140,6 @@ export interface MachineInfo {
   agent_version?: string;
   connected_at?: string;
   last_seen_at?: string;
-}
-
-export interface AuditLogEntry {
-  id: number;
-  call_id: string;
-  device_id?: string | null;
-  machine_name?: string | null;
-  tool_name: ToolName | string;
-  status: AuditStatus;
-  error_code?: ErrorCode | string | null;
-  duration_ms: number;
-  truncated: boolean;
-  created_at: string;
 }
 
 // ============================================================================

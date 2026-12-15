@@ -308,7 +308,14 @@ describe("Security review regression tests (H1, H2, M1, M2, M3, M5)", () => {
     });
     const sessionCookie = jar.get("tether_session")!;
 
-    for (const path of ["/", "/dashboard", "/api/devices", "/api/audit"]) {
+    for (const path of [
+      "/",
+      "/dashboard",
+      "/dashboard/guide",
+      "/dashboard/settings",
+      "/api/devices",
+      "/api/settings",
+    ]) {
       const res = await exports.default.fetch(`${TEST_ORIGIN}${path}`, {
         headers: {
           Cookie: `malformed=%ZZ; tether_session=${encodeURIComponent(sessionCookie)}`,

@@ -11,8 +11,6 @@ import {
   handleUpstreamLoginStart,
 } from "./auth";
 import {
-  handleAuditDelete,
-  handleAuditGet,
   handleDashboardGet,
   handleDeviceCodePost,
   handleDeviceDecisionPost,
@@ -39,11 +37,50 @@ export type {
   InvokeToolParams,
   InvokeToolResult,
   MachineSocketAttachment,
-  RecordAuditInput,
   ReviewerRuntimeConfig,
   UpdateUserSettingsInput,
   UpsertMachineInput,
 } from "./user-hub";
+
+function matchStaticAsset(pathname: string, method: string): Response | null {
+  const isReadMethod = method === "GET" || method === "HEAD";
+
+  if (pathname === "/favicon.ico") {
+    return isReadMethod
+      ? faviconIcoResponse(method)
+      : new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+  }
+
+  if (
+    pathname === "/assets/logo.png" ||
+    pathname === "/apple-touch-icon.png" ||
+    pathname === "/apple-touch-icon-precomposed.png"
+  ) {
+    return isReadMethod
+      ? logoPngResponse(method)
+      : new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+  }
+
+  if (pathname === "/assets/logo.jpg") {
+    return isReadMethod
+      ? logoJpgResponse(method)
+      : new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+  }
+
+  if (pathname === "/assets/site.js") {
+    return isReadMethod
+      ? siteScriptResponse(method)
+      : new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+  }
+
+  if (pathname === "/assets/dashboard.js") {
+    return isReadMethod
+      ? dashboardScriptResponse(method)
+      : new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+  }
+
+  return null;
+}
 
 const controlPlaneHandler: ExportedHandler<TetherEnv> & {
   fetch: NonNullable<ExportedHandler<TetherEnv>["fetch"]>;
@@ -140,25 +177,10 @@ const controlPlaneHandler: ExportedHandler<TetherEnv> & {
         return handleDeviceDecisionPost(request, env);
       }
 
-      // Same-origin static assets (no inline scripts allowed by CSP)
-      if (pathname === "/assets/site.js" && method === "GET") {
-        return siteScriptResponse();
-      }
-
-      if (pathname === "/assets/dashboard.js" && method === "GET") {
-        return dashboardScriptResponse();
-      }
-
-      if (pathname === "/assets/logo.jpg" && method === "GET") {
-        return logoJpgResponse();
-      }
-
-      if (pathname === "/assets/logo.png" && method === "GET") {
-        return logoPngResponse();
-      }
-
-      if (pathname === "/favicon.ico" && method === "GET") {
-        return faviconIcoResponse();
+      // Same-origin static assets & brand icons (GET + HEAD; no inline scripts allowed by CSP)
+      const staticAsset = matchStaticAsset(pathname, method);
+      if (staticAsset) {
+        return staticAsset;
       }
 
       // Public landing & legal/compliance pages (unauthenticated 200 OK)
@@ -174,9 +196,20 @@ const controlPlaneHandler: ExportedHandler<TetherEnv> & {
         return handleTermsGet(request, env);
       }
 
-      // Web Device Management Console & authenticated APIs
-      if (pathname === "/dashboard" && method === "GET") {
-        return handleDashboardGet(request, env);
+      // Web Device Management Console (multi-page) & authenticated APIs
+      if ((pathname === "/dashboard" || pathname === "/dashboard/") && method === "GET") {
+        return handleDashboardGet(request, env, "devices");
+      }
+
+      if ((pathname === "/dashboard/guide" || pathname === "/dashboard/guide/") && method === "GET") {
+        return handleDashboardGet(request, env, "guide");
+      }
+
+      if (
+        (pathname === "/dashboard/settings" || pathname === "/dashboard/settings/") &&
+        method === "GET"
+      ) {
+        return handleDashboardGet(request, env, "settings");
       }
 
       if (pathname === "/api/settings") {
@@ -215,15 +248,6 @@ const controlPlaneHandler: ExportedHandler<TetherEnv> & {
         return new Response("Method Not Allowed", {
           status: 405,
           headers: { Allow: "PATCH, DELETE" },
-        });
-      }
-
-      if (pathname === "/api/audit") {
-        if (method === "GET") return handleAuditGet(request, env);
-        if (method === "DELETE") return handleAuditDelete(request, env);
-        return new Response("Method Not Allowed", {
-          status: 405,
-          headers: { Allow: "GET, DELETE" },
         });
       }
 
@@ -299,6 +323,12 @@ export default {
         },
         { status: 400, headers: { "Cache-Control": "no-store" } },
       );
+    }
+
+    // Serve public static assets & icons directly before OAuthProvider (supports GET & HEAD).
+    const staticAsset = matchStaticAsset(url.pathname, request.method);
+    if (staticAsset) {
+      return staticAsset;
     }
 
     // MCP Streamable HTTP method enforcement before OAuthProvider auth check:

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { env, exports } from "cloudflare:workers";
-import { evictDurableObject } from "cloudflare:test";
+import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import {
   ERROR_CODES,
   MAX_TOOL_OUTPUT_BYTES,
@@ -49,7 +49,7 @@ describe("Tether Gateway Worker scaffold", () => {
 });
 
 describe("UserHubDO SQLite persistence and isolation", () => {
-  it("persists machines and metadata-only audit logs per user", async () => {
+  it("persists machines per user with strict tenant isolation and creates no audit_logs table", async () => {
     const userA = env.USER_HUB.getByName("user-a-test");
     const userB = env.USER_HUB.getByName("user-b-test");
 
@@ -64,16 +64,6 @@ describe("UserHubDO SQLite persistence and isolation", () => {
       online: true,
     });
 
-    await userA.recordAudit({
-      call_id: "call-1",
-      device_id: "dev-1",
-      machine_name: "macbook",
-      tool_name: "read",
-      status: "ok",
-      duration_ms: 14,
-      truncated: false,
-    });
-
     const machinesA = await userA.listMachines();
     expect(machinesA).toHaveLength(1);
     expect(machinesA[0]).toMatchObject({
@@ -83,70 +73,61 @@ describe("UserHubDO SQLite persistence and isolation", () => {
       online: true,
     });
 
-    const auditsA = await userA.getAuditLogs(10);
-    expect(auditsA).toHaveLength(1);
-    expect(auditsA[0]).toMatchObject({
-      call_id: "call-1",
-      tool_name: "read",
-      status: "ok",
-      duration_ms: 14,
-      truncated: false,
-    });
-
     // Verify SQLite state survives Durable Object eviction / hibernation.
     await evictDurableObject(userA);
     const machinesAfterEvict = await userA.listMachines();
     expect(machinesAfterEvict).toHaveLength(1);
     expect(machinesAfterEvict[0].name).toBe("macbook");
 
+    // Verify audit_logs table is NOT created.
+    const tables = await runInDurableObject(userA, (_instance, state) =>
+      state.storage.sql
+        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .toArray()
+        .map((r) => r.name),
+    );
+    expect(tables).toContain("machines");
+    expect(tables).toContain("user_settings");
+    expect(tables).not.toContain("audit_logs");
+
     // Strict tenant isolation: user B sees none of user A's state.
     expect(await userB.listMachines()).toHaveLength(0);
-    expect(await userB.getAuditLogs(10)).toHaveLength(0);
   });
 
-  it("caps audit_logs retention at 50 rows, defaults getAuditLogs to 10, and supports clearAuditLogs", async () => {
-    const userTrim = env.USER_HUB.getByName("user-audit-cap-test");
-    const userOther = env.USER_HUB.getByName("user-audit-other-test");
+  it("drops legacy audit_logs tables automatically when UserHubDO initializes", async () => {
+    const userLegacy = env.USER_HUB.getByName("user-legacy-audit-drop-test");
 
-    await userOther.recordAudit({
-      call_id: "other-1",
-      device_id: "dev-other",
-      machine_name: "other-box",
-      tool_name: "read",
-      status: "ok",
-      duration_ms: 5,
-      truncated: false,
+    // Simulate a legacy DO SQLite database containing an old audit_logs table and rows.
+    await runInDurableObject(userLegacy, (_instance, state) => {
+      state.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS audit_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          call_id TEXT NOT NULL,
+          tool_name TEXT NOT NULL,
+          status TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO audit_logs (call_id, tool_name, status, created_at)
+        VALUES ('legacy-1', 'read', 'ok', '2026-01-01T00:00:00.000Z');
+      `);
+      const before = state.storage.sql
+        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'audit_logs'")
+        .toArray();
+      expect(before).toHaveLength(1);
     });
 
-    for (let i = 1; i <= 65; i++) {
-      await userTrim.recordAudit({
-        call_id: `call-${i}`,
-        device_id: "dev-1",
-        machine_name: "macbook",
-        tool_name: "read",
-        status: "ok",
-        duration_ms: i,
-        truncated: false,
-      });
-    }
+    // Evict and wake DO so constructor initSchema() runs DROP TABLE IF EXISTS audit_logs.
+    await evictDurableObject(userLegacy);
+    expect(await userLegacy.listMachines()).toEqual([]);
 
-    // Default limit is 10, newest first
-    const defaultLogs = await userTrim.getAuditLogs();
-    expect(defaultLogs).toHaveLength(10);
-    expect(defaultLogs[0].call_id).toBe("call-65");
-    expect(defaultLogs[9].call_id).toBe("call-56");
-
-    // Requesting > 50 is capped at 50, and older rows (1..15) were trimmed
-    const allLogs = await userTrim.getAuditLogs(200);
-    expect(allLogs).toHaveLength(50);
-    expect(allLogs[0].call_id).toBe("call-65");
-    expect(allLogs[49].call_id).toBe("call-16");
-
-    // clearAuditLogs removes all rows for this user without affecting other users
-    expect(await userTrim.clearAuditLogs()).toEqual({ deleted: 50 });
-    expect(await userTrim.getAuditLogs(50)).toHaveLength(0);
-    expect(await userTrim.clearAuditLogs()).toEqual({ deleted: 0 });
-    expect(await userOther.getAuditLogs(10)).toHaveLength(1);
+    const afterTables = await runInDurableObject(userLegacy, (_instance, state) =>
+      state.storage.sql
+        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .toArray()
+        .map((r) => r.name),
+    );
+    expect(afterTables).not.toContain("audit_logs");
+    expect(afterTables).not.toContain("audit_logs_v2");
   });
 });
 

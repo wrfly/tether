@@ -2,7 +2,6 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { env, exports } from "cloudflare:workers";
 import {
   WS_CLOSE_CODES,
-  type AuditLogEntry,
   type DeviceCodeResponse,
   type DeviceTokenErrorResponse,
   type DeviceTokenResponse,
@@ -235,9 +234,9 @@ describe("CLI Device Flow & Web Device Management Console", () => {
       name: "Console B",
     });
 
-    // Unauthenticated API calls rejected with 401
+    // Unauthenticated API calls rejected with 401; removed /api/audit returns 404
     expect((await exports.default.fetch(`${TEST_ORIGIN}/api/devices`)).status).toBe(401);
-    expect((await exports.default.fetch(`${TEST_ORIGIN}/api/audit`)).status).toBe(401);
+    expect((await exports.default.fetch(`${TEST_ORIGIN}/api/audit`)).status).toBe(404);
 
     const dev1 = await provisionDevice(jarA, "laptop-1");
     const dev2 = await provisionDevice(jarA, "linux-box");
@@ -467,147 +466,50 @@ describe("CLI Device Flow & Web Device Management Console", () => {
     expect(await nullSameOriginApprove.text()).toContain("Machine Approved");
   });
 
-  it("caps dashboard audit display to 10, /api/audit default 10 max 50, and supports CSRF-protected DELETE /api/audit", async () => {
-    const jarA = new CookieJar();
-    await signInWithMockGoogle(jarA, {
-      sub: "audit-ui-user-a",
-      email: "audit-a@example.com",
-      name: "Audit A",
+  it("removes /api/audit endpoints completely (404) and omits audit UI/script from Console", async () => {
+    const jar = new CookieJar();
+    await signInWithMockGoogle(jar, {
+      sub: "no-audit-ui-user",
+      email: "no-audit@example.com",
+      name: "No Audit",
     });
 
-    const jarB = new CookieJar();
-    await signInWithMockGoogle(jarB, {
-      sub: "audit-ui-user-b",
-      email: "audit-b@example.com",
-      name: "Audit B",
-    });
-
-    // Unauthenticated DELETE /api/audit -> 401; unsupported POST -> 405
+    // Both unauthenticated and authenticated /api/audit GET/DELETE return 404
+    expect((await exports.default.fetch(`${TEST_ORIGIN}/api/audit`)).status).toBe(404);
     expect(
       (await exports.default.fetch(`${TEST_ORIGIN}/api/audit`, { method: "DELETE" })).status,
-    ).toBe(401);
-    const postAuditRes = await jarA.fetch("/api/audit", { method: "POST" });
-    expect(postAuditRes.status).toBe(405);
-    expect(postAuditRes.headers.get("Allow")).toBe("GET, DELETE");
+    ).toBe(404);
+    expect((await jar.fetch("/api/audit")).status).toBe(404);
+    expect(
+      (
+        await jar.fetch("/api/audit", {
+          method: "DELETE",
+          headers: {
+            Origin: TEST_ORIGIN,
+            "X-CSRF-Token": jar.get("tether_csrf")!,
+          },
+        })
+      ).status,
+    ).toBe(404);
 
-    // Empty dashboard hides Clear button
-    const emptyDashRes = await jarA.fetch("/dashboard");
-    expect(emptyDashRes.status).toBe(200);
-    const emptyHtml = await emptyDashRes.text();
-    expect(emptyHtml).toContain("No tool invocations recorded yet.");
-    expect(emptyHtml).not.toContain('data-action="clear-audit"');
-
-    // Look up user IDs from D1 and populate 60 audit rows for A and 2 for B
-    const userARow = await env.DB.prepare("SELECT id FROM users WHERE email = ?")
-      .bind("audit-a@example.com")
-      .first<{ id: string }>();
-    const userBRow = await env.DB.prepare("SELECT id FROM users WHERE email = ?")
-      .bind("audit-b@example.com")
-      .first<{ id: string }>();
-    expect(userARow?.id).toBeTruthy();
-    expect(userBRow?.id).toBeTruthy();
-
-    const hubA = env.USER_HUB.getByName(userARow!.id);
-    const hubB = env.USER_HUB.getByName(userBRow!.id);
-
-    for (let i = 1; i <= 60; i++) {
-      await hubA.recordAudit({
-        call_id: `audit-call-${i}`,
-        device_id: "dev-a",
-        machine_name: `audit-box-${i}`,
-        tool_name: "read",
-        status: "ok",
-        duration_ms: i,
-        truncated: false,
-      });
-    }
-    for (let i = 1; i <= 2; i++) {
-      await hubB.recordAudit({
-        call_id: `audit-b-${i}`,
-        device_id: "dev-b",
-        machine_name: `other-box-${i}`,
-        tool_name: "glob",
-        status: "ok",
-        duration_ms: 3,
-        truncated: false,
-      });
-    }
-
-    // GET /api/audit defaults to 10; limit > 50 caps at 50
-    const defaultAuditRes = await jarA.fetch("/api/audit");
-    expect(defaultAuditRes.status).toBe(200);
-    const defaultBody = await defaultAuditRes.json<{ entries: AuditLogEntry[] }>();
-    expect(defaultBody.entries).toHaveLength(10);
-    expect(defaultBody.entries[0].call_id).toBe("audit-call-60");
-    expect(defaultBody.entries[9].call_id).toBe("audit-call-51");
-
-    const cappedAuditRes = await jarA.fetch("/api/audit?limit=100");
-    expect(cappedAuditRes.status).toBe(200);
-    const cappedBody = await cappedAuditRes.json<{ entries: AuditLogEntry[] }>();
-    expect(cappedBody.entries).toHaveLength(50);
-    expect(cappedBody.entries[0].call_id).toBe("audit-call-60");
-    expect(cappedBody.entries[49].call_id).toBe("audit-call-11");
-
-    // Dashboard (both / and /dashboard) renders only 10 latest entries + Clear button + strict CSP
-    for (const path of ["/", "/dashboard"]) {
-      const res = await jarA.fetch(path);
+    // Dashboard pages never render audit log cards or clear-audit buttons
+    for (const path of ["/", "/dashboard", "/dashboard/guide", "/dashboard/settings"]) {
+      const res = await jar.fetch(path);
       expect(res.status).toBe(200);
       expect(res.headers.get("Content-Security-Policy")).toContain("script-src 'self'");
       const html = await res.text();
-      expect(html).toContain('data-action="clear-audit"');
+      expect(html).not.toContain('data-action="clear-audit"');
+      expect(html).not.toContain("Recent Audit Log");
+      expect(html).not.toContain("近期审计日志");
       expect(html).not.toMatch(/\bonclick=/i);
       expect(html).not.toMatch(/<script(?:\s[^>]*)?>\s*[^<\s]/i);
-      expect(html).toContain("audit-box-60");
-      expect(html).toContain("audit-box-51");
-      expect(html).not.toContain("audit-box-50");
     }
 
-    // /assets/dashboard.js delegates clear-audit to DELETE /api/audit with X-CSRF-Token
+    // /assets/dashboard.js no longer references /api/audit or clear-audit
     const jsRes = await exports.default.fetch(`${TEST_ORIGIN}/assets/dashboard.js`);
     expect(jsRes.status).toBe(200);
     const jsBody = await jsRes.text();
-    expect(jsBody).toContain("clear-audit");
-    expect(jsBody).toContain("/api/audit");
-    expect(jsBody).toContain("method: 'DELETE'");
-
-    // DELETE /api/audit rejects missing/invalid CSRF and cross-site Origin with 403
-    const noCsrfDel = await jarA.fetch("/api/audit", {
-      method: "DELETE",
-      headers: { Origin: TEST_ORIGIN },
-    });
-    expect(noCsrfDel.status).toBe(403);
-
-    const crossSiteDel = await jarA.fetch("/api/audit", {
-      method: "DELETE",
-      headers: {
-        Origin: "https://evil.example",
-        "X-CSRF-Token": jarA.get("tether_csrf")!,
-      },
-    });
-    expect(crossSiteDel.status).toBe(403);
-
-    // Valid CSRF DELETE /api/audit clears user A's logs and isolates user B's logs
-    const okDel = await jarA.fetch("/api/audit", {
-      method: "DELETE",
-      headers: {
-        Origin: TEST_ORIGIN,
-        "X-CSRF-Token": jarA.get("tether_csrf")!,
-      },
-    });
-    expect(okDel.status).toBe(200);
-    expect(await okDel.json()).toEqual({ cleared: true, deleted: 50 });
-
-    const afterClearA = await jarA.fetch("/api/audit");
-    expect(await afterClearA.json<{ entries: AuditLogEntry[] }>()).toEqual({ entries: [] });
-
-    const afterClearDash = await jarA.fetch("/dashboard");
-    const afterClearHtml = await afterClearDash.text();
-    expect(afterClearHtml).toContain("No tool invocations recorded yet.");
-    expect(afterClearHtml).not.toContain('data-action="clear-audit"');
-
-    // User B's audit logs remain untouched
-    const afterClearB = await jarB.fetch("/api/audit");
-    const bodyB = await afterClearB.json<{ entries: AuditLogEntry[] }>();
-    expect(bodyB.entries).toHaveLength(2);
+    expect(jsBody).not.toContain("clear-audit");
+    expect(jsBody).not.toContain("/api/audit");
   });
 });

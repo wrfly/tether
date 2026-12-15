@@ -335,11 +335,11 @@ access_token = tok["access_token"]
 assert access_token and tok.get("token_type", "").lower() == "bearer", f"Unexpected token payload: {tok}"
 print(f"  [OK] Exchanged PKCE auth code for Bearer access_token (refresh_token={'yes' if tok.get('refresh_token') else 'no'})")
 
-# Verify dashboard routes (both / and /dashboard) with authenticated session
-for dash_path in ("/", "/dashboard"):
+# Verify multi-page dashboard routes (/, /dashboard, /dashboard/guide, /dashboard/settings) with authenticated session
+for dash_path in ("/", "/dashboard", "/dashboard/guide", "/dashboard/settings"):
     st_dash, _, dash_html = req("GET", dash_path)
     assert st_dash == 200 and "Tether" in dash_html, f"GET {dash_path} failed: {st_dash}"
-print("  [OK] Authenticated dashboard routes GET / and GET /dashboard return 200")
+print("  [OK] Authenticated dashboard routes (/, /dashboard, /dashboard/guide, /dashboard/settings) return 200")
 
 # Persist cookies & access_token for subsequent steps
 cookies_dict = {c.name: c.value for c in cj}
@@ -674,7 +674,7 @@ assert not alive, f"Orphan sleep process {sleep_pid} is still alive after cancel
 print(f"  [OK] bash_status(cancel=true) terminated job {job_id} and verified sleep_pid={sleep_pid} is gone")
 PY
 
-log "8/8 Revoking device (close 4001) & auditing D1 / DO SQLite / /api/audit for zero payload leakage"
+log "8/8 Revoking device (close 4001) & auditing D1 / DO SQLite for zero payload leakage"
 python3 - "${BASE_URL}" "${STATE_JSON}" "${AGENT_CONFIG}" <<'PY'
 import json
 import sys
@@ -723,13 +723,14 @@ done
 grep -Eiq "revoked|4001" "${AGENT_LOG}" || fail "tether up log missing revocation/4001 reason"
 printf '  [OK] tether up exited immediately on revocation (rc=%d, stopped reconnecting)\n' "${agent_rc}"
 
-# Verify /api/audit + local D1 & DO SQLite files contain metadata only (ZERO payload leaks)
+# Verify /api/audit is removed (404) and local D1 & DO SQLite files contain ZERO payload leaks or audit_logs table
 python3 - "${BASE_URL}" "${STATE_JSON}" "${AGENT_CONFIG}" "${WRANGLER_STATE}" <<'PY'
 import glob
 import json
 import os
 import sqlite3
 import sys
+import urllib.error
 import urllib.request
 
 base_url, state_path, agent_cfg_path, wrangler_state = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3], sys.argv[4]
@@ -751,46 +752,34 @@ sensitive_markers = [
     device_token,
 ]
 
-# 1. Check /api/audit
+# 1. Confirm /api/audit has been removed (404)
 r = urllib.request.Request(f"{base_url}/api/audit?limit=100", headers={"Cookie": cookie_header})
-resp = urllib.request.urlopen(r, timeout=15)
-raw_audit = resp.read().decode("utf-8")
-audit = json.loads(raw_audit)
-entries = audit.get("entries", [])
-tool_names = {e["tool_name"] for e in entries}
-required_tools = {"list_machines", "write", "read", "edit", "glob", "grep", "bash", "bash_status"}
-missing = required_tools - tool_names
-assert not missing, f"Missing tools in /api/audit: {missing} (got {tool_names})"
-error_codes = {e.get("error_code") for e in entries}
-assert "PATH_OUTSIDE_ROOT" in error_codes, f"Expected PATH_OUTSIDE_ROOT in /api/audit error_codes: {error_codes}"
-
-for marker in sensitive_markers:
-    assert marker not in raw_audit, f"LEAK DETECTED in /api/audit response: {marker}"
-print(f"  [OK] /api/audit recorded {len(entries)} metadata-only entries across all 8 tools with ZERO payload leaks")
+try:
+    urllib.request.urlopen(r, timeout=15)
+    raise AssertionError("Expected 404 for removed /api/audit endpoint")
+except urllib.error.HTTPError as e:
+    assert e.code == 404, f"Expected 404 for /api/audit, got {e.code}"
+print("  [OK] /api/audit removed (404)")
 
 # 2. Inspect local D1 & DO SQLite files directly
 sqlite_files = glob.glob(os.path.join(wrangler_state, "**", "*.sqlite"), recursive=True)
 assert sqlite_files, f"No sqlite files found under {wrangler_state}"
 
 found_d1_devices = False
-found_do_audit = False
+found_do_machines = False
 
 for db_path in sqlite_files:
     conn = sqlite3.connect(db_path)
     try:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "audit_logs" not in tables, f"Unexpected audit_logs table in {os.path.basename(db_path)}"
         if "devices" in tables:
             found_d1_devices = True
             row = conn.execute("SELECT id, revoked_at, token_hash FROM devices WHERE id = ?", (device_id,)).fetchone()
             assert row is not None and row[1] is not None, f"D1 device {device_id} not marked revoked: {row}"
             assert row[2] != device_token, "D1 stored plaintext device_token!"
-        if "audit_logs" in tables:
-            found_do_audit = True
-            rows = conn.execute("SELECT * FROM audit_logs").fetchall()
-            assert len(rows) >= len(required_tools), f"Expected audit_logs rows in DO SQLite, got {len(rows)}"
-            dumped = json.dumps(rows)
-            for marker in sensitive_markers:
-                assert marker not in dumped, f"LEAK DETECTED in DO SQLite audit_logs: {marker}"
+        if "machines" in tables:
+            found_do_machines = True
         # Scan all user tables in this sqlite DB for sensitive markers
         for tbl in tables:
             if tbl.startswith("sqlite_") or tbl.startswith("_cf_"):
@@ -803,8 +792,8 @@ for db_path in sqlite_files:
         conn.close()
 
 assert found_d1_devices, "Did not find local D1 devices table"
-assert found_do_audit, "Did not find local DO audit_logs table"
-print("  [OK] Local D1 & UserHubDO SQLite inspected: device revoked, token hashed, ZERO content/output leaks")
+assert found_do_machines, "Did not find local DO machines table"
+print("  [OK] Local D1 & UserHubDO SQLite inspected: device revoked, token hashed, no audit_logs table, ZERO content/output leaks")
 PY
 
 log "ALL E2E CHECKS PASSED!"
