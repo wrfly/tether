@@ -15,6 +15,7 @@ export default defineConfig(async () => {
         miniflare: {
           bindings: {
             TEST_MIGRATIONS: migrations,
+            GATEWAY_PUBLIC_URL: "",
             SESSION_SECRET: "test-session-secret-0123456789abcdef0123456789abcdef",
             GOOGLE_CLIENT_ID: "test-google-client-id",
             GOOGLE_CLIENT_SECRET: "test-google-client-secret",

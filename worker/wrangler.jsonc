@@ -4,6 +4,17 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-14",
   "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    {
+      "pattern": "tether.kfd.me",
+      "custom_domain": true
+    }
+  ],
+  "vars": {
+    "GATEWAY_PUBLIC_URL": "https://tether.kfd.me"
+  },
   "observability": {
     "enabled": true,
     "logs": {
@@ -15,23 +26,20 @@
       "head_sampling_rate": 0.1
     }
   },
-  // Local dev injects GATEWAY_PUBLIC_URL via `.dev.vars` or `wrangler dev --var`.
-  // In production, either omit GATEWAY_PUBLIC_URL (uses HTTPS request origin) or set
-  // your canonical https:// gateway origin explicitly.
-  // Replace placeholder IDs with real Cloudflare resource IDs before remote deploy.
+  // Local dev overrides GATEWAY_PUBLIC_URL via `.dev.vars` or `wrangler dev --var`.
   // Secrets (never put in wrangler.jsonc): GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
   // GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, SESSION_SECRET -> set via `wrangler secret put`.
   "kv_namespaces": [
     {
       "binding": "OAUTH_KV",
-      "id": "00000000000000000000000000000000"
+      "id": "38e00e70271048338cc7cf2ea5dd2db0"
     }
   ],
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "tether-db",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "4c29ca2a-dd04-4d40-bea1-bfd1af7c1063",
       "migrations_dir": "migrations"
     }
   ],
