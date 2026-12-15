@@ -2,15 +2,17 @@ import { z } from "zod";
 import { logEvent, type OAuthUserProps, type TetherEnv } from "./env";
 import {
   ERROR_CODES,
+  getMcpToolsForApprovalMode,
+  isReviewedToolName,
   MAX_BASH_MAX_RUNTIME_SEC,
   MAX_BASH_WAIT_SEC,
   MAX_TOOL_OUTPUT_BYTES,
   MAX_WRITE_CONTENT_BYTES,
-  MCP_TOOLS,
   TOOL_NAMES,
   truncateToolOutput,
   type ToolName,
 } from "./protocol";
+import { reviewToolCall } from "./reviewer";
 import type { ToolArgs } from "./user-hub";
 
 const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set([
@@ -208,7 +210,9 @@ async function handleSingleRpcMessage(
     }
 
     case "tools/list": {
-      return rpcResult(id, { tools: MCP_TOOLS });
+      const hub = env.USER_HUB.getByName(userId);
+      const settings = await hub.getSettings();
+      return rpcResult(id, { tools: getMcpToolsForApprovalMode(settings.approval_mode) });
     }
 
     case "tools/call": {
@@ -262,6 +266,79 @@ async function handleSingleRpcMessage(
 
       const callId = crypto.randomUUID();
       const hub = env.USER_HUB.getByName(userId);
+
+      // Independent AI Auto-Reviewer gate for mutating/exec tools (write, edit, bash).
+      // Read-only tools (list_machines, read, glob, grep, bash_status) bypass review.
+      if (isReviewedToolName(params.name)) {
+        const reviewerCfg = await hub.getReviewerRuntimeConfig();
+        if (reviewerCfg.reviewer_enabled) {
+          if (!reviewerCfg.has_api_key || !reviewerCfg.api_key) {
+            const msg = reviewerCfg.decrypt_error
+              ? "AI auto-reviewer could not decrypt your stored Gemini API key. Please re-save your API key in the Tether console."
+              : "AI auto-reviewer is enabled, but no Gemini API key is configured. Please configure your Gemini API key in the Tether console.";
+            await hub.recordAudit({
+              call_id: callId,
+              device_id: null,
+              machine_name: null,
+              tool_name: params.name,
+              status: "review_error",
+              error_code: ERROR_CODES.REVIEW_ERROR,
+              duration_ms: 0,
+              truncated: false,
+            });
+            logEvent("warn", "ai_reviewer_blocked", {
+              user_id: userId,
+              call_id: callId,
+              tool: params.name,
+              status: "review_error",
+              reason_code: reviewerCfg.decrypt_error ? "decrypt_error" : "missing_api_key",
+            });
+            return rpcResult(id, mcpToolError(ERROR_CODES.REVIEW_ERROR, msg));
+          }
+
+          const review = await reviewToolCall({
+            tool: params.name,
+            args: parsed.data,
+            model: reviewerCfg.reviewer_model,
+            apiKey: reviewerCfg.api_key,
+            customRules: reviewerCfg.reviewer_custom_rules,
+          });
+
+          if (!review.allowed) {
+            await hub.recordAudit({
+              call_id: callId,
+              device_id: null,
+              machine_name: null,
+              tool_name: params.name,
+              status: review.status,
+              error_code: review.errorCode,
+              duration_ms: review.durationMs,
+              truncated: false,
+            });
+            logEvent("warn", "ai_reviewer_blocked", {
+              user_id: userId,
+              call_id: callId,
+              tool: params.name,
+              status: review.status,
+              risk: review.risk ?? null,
+              model: reviewerCfg.reviewer_model,
+              duration_ms: review.durationMs,
+              http_status: review.httpStatus ?? null,
+            });
+            return rpcResult(id, mcpToolError(review.errorCode, review.message));
+          }
+
+          logEvent("info", "ai_reviewer_allowed", {
+            user_id: userId,
+            call_id: callId,
+            tool: params.name,
+            risk: review.risk,
+            model: reviewerCfg.reviewer_model,
+            duration_ms: review.durationMs,
+          });
+        }
+      }
+
       const result = await hub.invokeTool({
         callId,
         tool: params.name,

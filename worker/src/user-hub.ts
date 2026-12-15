@@ -1,17 +1,24 @@
 import { DurableObject } from "cloudflare:workers";
+import { decryptSecret, encryptSecret, maskApiKey, resolveSessionSecret } from "./crypto";
 import { touchDeviceMetadata } from "./db";
 import { logEvent, type TetherEnv } from "./env";
 import {
+  DEFAULT_APPROVAL_MODE,
+  DEFAULT_REVIEWER_MODEL,
   DEFAULT_TOOL_TIMEOUT_MS,
   ERROR_CODES,
   HEARTBEAT_INTERVAL_SEC,
   HEARTBEAT_PING_TEXT,
   HEARTBEAT_PONG_TEXT,
+  isApprovalMode,
+  isValidReviewerModel,
+  MAX_REVIEWER_CUSTOM_RULES_LENGTH,
   MAX_TOOL_OUTPUT_BYTES,
   PROTOCOL_VERSION,
   truncateToolOutput,
   WS_CLOSE_CODES,
   type AgentToolName,
+  type ApprovalMode,
   type AuditLogEntry,
   type AuditStatus,
   type ErrorCode,
@@ -24,6 +31,7 @@ import {
   type ToolCancelFrame,
   type ToolName,
   type ToolResultFrame,
+  type UserSettingsPublic,
 } from "./protocol";
 
 export const MAX_AUDIT_ROWS = 50;
@@ -84,6 +92,39 @@ interface AuditRow {
   duration_ms: number;
   truncated: number;
   created_at: string;
+}
+
+interface UserSettingsRow {
+  [key: string]: SqlStorageValue;
+  id: number;
+  approval_mode: string;
+  reviewer_enabled: number;
+  reviewer_model: string;
+  reviewer_api_key_enc: string | null;
+  reviewer_api_key_hint: string | null;
+  reviewer_custom_rules: string;
+  updated_at: string;
+}
+
+export interface UpdateUserSettingsInput {
+  approval_mode?: ApprovalMode;
+  reviewer_enabled?: boolean;
+  reviewer_model?: string;
+  /** Non-empty plaintext API key to encrypt and store; omit/undefined to preserve existing key. */
+  reviewer_api_key?: string;
+  /** Set true to remove the stored encrypted API key. */
+  clear_api_key?: boolean;
+  reviewer_custom_rules?: string;
+}
+
+export interface ReviewerRuntimeConfig {
+  approval_mode: ApprovalMode;
+  reviewer_enabled: boolean;
+  reviewer_model: string;
+  has_api_key: boolean;
+  api_key: string | null;
+  decrypt_error: boolean;
+  reviewer_custom_rules: string;
 }
 
 export interface UpsertMachineInput {
@@ -185,7 +226,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
         device_id TEXT,
         machine_name TEXT,
         tool_name TEXT NOT NULL,
-        status TEXT NOT NULL CHECK (status IN ('ok', 'error', 'timeout', 'cancelled')),
+        status TEXT NOT NULL CHECK (status IN ('ok', 'error', 'timeout', 'cancelled', 'review_denied', 'review_error')),
         error_code TEXT,
         duration_ms INTEGER NOT NULL DEFAULT 0,
         truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
@@ -194,7 +235,54 @@ export class UserHubDO extends DurableObject<TetherEnv> {
 
       CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at
         ON audit_logs(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS user_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        approval_mode TEXT NOT NULL DEFAULT 'strict' CHECK (approval_mode IN ('strict', 'balanced', 'auto')),
+        reviewer_enabled INTEGER NOT NULL DEFAULT 0 CHECK (reviewer_enabled IN (0, 1)),
+        reviewer_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash-lite',
+        reviewer_api_key_enc TEXT,
+        reviewer_api_key_hint TEXT,
+        reviewer_custom_rules TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
     `);
+
+    // Upgrade existing DO audit_logs tables created before review_denied/review_error statuses existed.
+    const auditTableMeta = this.ctx.storage.sql
+      .exec<{ sql: string | null }>(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'audit_logs'",
+      )
+      .toArray()[0];
+    if (auditTableMeta?.sql && !auditTableMeta.sql.includes("review_denied")) {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE audit_logs_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          call_id TEXT NOT NULL,
+          device_id TEXT,
+          machine_name TEXT,
+          tool_name TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('ok', 'error', 'timeout', 'cancelled', 'review_denied', 'review_error')),
+          error_code TEXT,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO audit_logs_v2 (
+          id, call_id, device_id, machine_name, tool_name, status,
+          error_code, duration_ms, truncated, created_at
+        )
+        SELECT
+          id, call_id, device_id, machine_name, tool_name, status,
+          error_code, duration_ms, truncated, created_at
+        FROM audit_logs;
+        DROP TABLE audit_logs;
+        ALTER TABLE audit_logs_v2 RENAME TO audit_logs;
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at
+          ON audit_logs(created_at DESC);
+      `);
+    }
+
     this.pruneAuditLogs();
   }
 
@@ -661,6 +749,159 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       this.ctx.storage.sql.exec("DELETE FROM audit_logs");
     }
     return { deleted };
+  }
+
+  private getSettingsRow(): UserSettingsRow | undefined {
+    return this.ctx.storage.sql
+      .exec<UserSettingsRow>("SELECT * FROM user_settings WHERE id = 1")
+      .toArray()[0];
+  }
+
+  private rowToPublicSettings(row: UserSettingsRow | undefined): UserSettingsPublic {
+    if (!row) {
+      return {
+        approval_mode: DEFAULT_APPROVAL_MODE,
+        reviewer_enabled: false,
+        reviewer_model: DEFAULT_REVIEWER_MODEL,
+        has_api_key: false,
+        api_key_hint: null,
+        reviewer_custom_rules: "",
+        updated_at: null,
+      };
+    }
+
+    const hasKey = Boolean(row.reviewer_api_key_enc);
+    return {
+      approval_mode: isApprovalMode(row.approval_mode) ? row.approval_mode : DEFAULT_APPROVAL_MODE,
+      reviewer_enabled: row.reviewer_enabled === 1,
+      reviewer_model: isValidReviewerModel(row.reviewer_model)
+        ? row.reviewer_model
+        : DEFAULT_REVIEWER_MODEL,
+      has_api_key: hasKey,
+      api_key_hint: hasKey ? (row.reviewer_api_key_hint ?? "...") : null,
+      reviewer_custom_rules: row.reviewer_custom_rules ?? "",
+      updated_at: row.updated_at,
+    };
+  }
+
+  async getSettings(): Promise<UserSettingsPublic> {
+    return this.rowToPublicSettings(this.getSettingsRow());
+  }
+
+  async updateSettings(input: UpdateUserSettingsInput): Promise<UserSettingsPublic> {
+    const existing = this.getSettingsRow();
+    const now = new Date().toISOString();
+
+    const nextMode: ApprovalMode =
+      input.approval_mode !== undefined
+        ? isApprovalMode(input.approval_mode)
+          ? input.approval_mode
+          : DEFAULT_APPROVAL_MODE
+        : existing && isApprovalMode(existing.approval_mode)
+          ? existing.approval_mode
+          : DEFAULT_APPROVAL_MODE;
+
+    const nextEnabled: boolean =
+      input.reviewer_enabled !== undefined
+        ? Boolean(input.reviewer_enabled)
+        : existing
+          ? existing.reviewer_enabled === 1
+          : false;
+
+    const nextModel: string =
+      input.reviewer_model !== undefined
+        ? input.reviewer_model
+        : existing && isValidReviewerModel(existing.reviewer_model)
+          ? existing.reviewer_model
+          : DEFAULT_REVIEWER_MODEL;
+
+    if (!isValidReviewerModel(nextModel)) {
+      throw new Error("Invalid reviewer_model");
+    }
+
+    const nextCustomRules: string =
+      input.reviewer_custom_rules !== undefined
+        ? input.reviewer_custom_rules.replace(/\x00/g, "").slice(0, MAX_REVIEWER_CUSTOM_RULES_LENGTH)
+        : (existing?.reviewer_custom_rules ?? "");
+
+    let nextKeyEnc: string | null = existing?.reviewer_api_key_enc ?? null;
+    let nextKeyHint: string | null = existing?.reviewer_api_key_hint ?? null;
+
+    if (input.clear_api_key) {
+      nextKeyEnc = null;
+      nextKeyHint = null;
+    } else if (typeof input.reviewer_api_key === "string" && input.reviewer_api_key.length > 0) {
+      const secret = resolveSessionSecret(this.env);
+      const aad = this.ctx.id.toString();
+      nextKeyEnc = await encryptSecret(input.reviewer_api_key, secret, aad);
+      nextKeyHint = maskApiKey(input.reviewer_api_key);
+    }
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO user_settings (
+        id, approval_mode, reviewer_enabled, reviewer_model,
+        reviewer_api_key_enc, reviewer_api_key_hint, reviewer_custom_rules, updated_at
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        approval_mode = excluded.approval_mode,
+        reviewer_enabled = excluded.reviewer_enabled,
+        reviewer_model = excluded.reviewer_model,
+        reviewer_api_key_enc = excluded.reviewer_api_key_enc,
+        reviewer_api_key_hint = excluded.reviewer_api_key_hint,
+        reviewer_custom_rules = excluded.reviewer_custom_rules,
+        updated_at = excluded.updated_at`,
+      nextMode,
+      nextEnabled ? 1 : 0,
+      nextModel,
+      nextKeyEnc,
+      nextKeyHint,
+      nextCustomRules,
+      now,
+    );
+
+    return this.rowToPublicSettings(this.getSettingsRow());
+  }
+
+  /**
+   * Internal RPC for MCP reviewer and test-reviewer: returns runtime settings
+   * and (only when needed) decrypts the AES-256-GCM encrypted Gemini API key in memory.
+   */
+  async getReviewerRuntimeConfig(options?: {
+    decryptKey?: boolean;
+  }): Promise<ReviewerRuntimeConfig> {
+    const row = this.getSettingsRow();
+    const pub = this.rowToPublicSettings(row);
+    const shouldDecrypt = Boolean(row?.reviewer_api_key_enc) && (pub.reviewer_enabled || options?.decryptKey);
+
+    if (!shouldDecrypt || !row?.reviewer_api_key_enc) {
+      return {
+        approval_mode: pub.approval_mode,
+        reviewer_enabled: pub.reviewer_enabled,
+        reviewer_model: pub.reviewer_model,
+        has_api_key: pub.has_api_key,
+        api_key: null,
+        decrypt_error: false,
+        reviewer_custom_rules: pub.reviewer_custom_rules,
+      };
+    }
+
+    let decrypted: string | null = null;
+    try {
+      const secret = resolveSessionSecret(this.env);
+      decrypted = await decryptSecret(row.reviewer_api_key_enc, secret, this.ctx.id.toString());
+    } catch {
+      decrypted = null;
+    }
+
+    return {
+      approval_mode: pub.approval_mode,
+      reviewer_enabled: pub.reviewer_enabled,
+      reviewer_model: pub.reviewer_model,
+      has_api_key: true,
+      api_key: decrypted,
+      decrypt_error: decrypted === null,
+      reviewer_custom_rules: pub.reviewer_custom_rules,
+    };
   }
 
   override async webSocketMessage(

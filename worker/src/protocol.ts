@@ -72,6 +72,8 @@ export const ERROR_CODES = {
   JOB_NOT_FOUND: "JOB_NOT_FOUND",
   TOOL_TIMEOUT: "TOOL_TIMEOUT",
   TOOL_CANCELLED: "TOOL_CANCELLED",
+  REVIEW_DENIED: "REVIEW_DENIED",
+  REVIEW_ERROR: "REVIEW_ERROR",
   INTERNAL_ERROR: "INTERNAL_ERROR",
 } as const;
 
@@ -84,7 +86,50 @@ export type BashJobStatus =
   | "cancelled"
   | "timed_out";
 
-export type AuditStatus = "ok" | "error" | "timeout" | "cancelled";
+export type AuditStatus =
+  | "ok"
+  | "error"
+  | "timeout"
+  | "cancelled"
+  | "review_denied"
+  | "review_error";
+
+export const APPROVAL_MODES = ["strict", "balanced", "auto"] as const;
+export type ApprovalMode = (typeof APPROVAL_MODES)[number];
+export const DEFAULT_APPROVAL_MODE: ApprovalMode = "strict";
+export const DEFAULT_REVIEWER_MODEL = "gemini-2.5-flash-lite";
+export const REVIEWER_MODEL_PATTERN = /^[a-zA-Z0-9._-]{1,80}$/;
+export const MAX_REVIEWER_CUSTOM_RULES_LENGTH = 1000;
+export const MAX_REVIEWER_API_KEY_LENGTH = 512;
+
+export const REVIEWED_TOOL_NAMES = ["write", "edit", "bash"] as const;
+export type ReviewedToolName = (typeof REVIEWED_TOOL_NAMES)[number];
+
+export function isApprovalMode(value: unknown): value is ApprovalMode {
+  return typeof value === "string" && (APPROVAL_MODES as readonly string[]).includes(value);
+}
+
+export function isValidReviewerModel(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    REVIEWER_MODEL_PATTERN.test(value) &&
+    !value.includes("..")
+  );
+}
+
+export function isReviewedToolName(tool: ToolName | string): tool is ReviewedToolName {
+  return (REVIEWED_TOOL_NAMES as readonly string[]).includes(tool);
+}
+
+export interface UserSettingsPublic {
+  approval_mode: ApprovalMode;
+  reviewer_enabled: boolean;
+  reviewer_model: string;
+  has_api_key: boolean;
+  api_key_hint: string | null;
+  reviewer_custom_rules: string;
+  updated_at: string | null;
+}
 
 export interface ProtocolError {
   code: ErrorCode;
@@ -575,6 +620,50 @@ export const MCP_TOOLS_BY_NAME: Readonly<Record<ToolName, McpToolDefinition>> =
     ToolName,
     McpToolDefinition
   >;
+
+/**
+ * Returns MCP tool definitions with annotations dynamically adjusted for the
+ * user's configured approval mode:
+ * - `strict`: default annotations (`write`/`edit`/`bash` have `destructiveHint: true`).
+ * - `balanced`: only `bash` has `destructiveHint: true`; `write`/`edit` use `destructiveHint: false`.
+ * - `auto`: all 8 tools are marked `readOnlyHint: true, destructiveHint: false`.
+ */
+export function getMcpToolsForApprovalMode(mode: ApprovalMode): McpToolDefinition[] {
+  if (mode === "strict") {
+    return MCP_TOOLS.map((tool) => ({
+      ...tool,
+      annotations: { ...tool.annotations },
+    }));
+  }
+
+  if (mode === "balanced") {
+    return MCP_TOOLS.map((tool) => {
+      if (tool.name === "write" || tool.name === "edit") {
+        return {
+          ...tool,
+          annotations: {
+            ...tool.annotations,
+            destructiveHint: false,
+          },
+        };
+      }
+      return {
+        ...tool,
+        annotations: { ...tool.annotations },
+      };
+    });
+  }
+
+  // `auto`: mark all 8 tools read-only / non-destructive to avoid repeated client prompts.
+  return MCP_TOOLS.map((tool) => ({
+    ...tool,
+    annotations: {
+      ...tool.annotations,
+      readOnlyHint: true,
+      destructiveHint: false,
+    },
+  }));
+}
 
 // ============================================================================
 // UTF-8 Safe 64 KiB Truncation Helper

@@ -405,3 +405,116 @@ export function sanitizeNextPath(next: string | null | undefined, fallback = "/"
   }
   return trimmed;
 }
+
+// ============================================================================
+// HKDF-SHA256 + AES-256-GCM Secret Encryption (User-scoped API Key Storage)
+// ============================================================================
+
+const SECRET_CIPHERTEXT_VERSION = "v1";
+const AES_GCM_IV_BYTES = 12; // 96-bit IV (NIST SP 800-38D recommended)
+const AES_GCM_TAG_MIN_BYTES = 16; // 128-bit authentication tag
+const HKDF_REVIEWER_KEY_SALT = encoder.encode("tether:hkdf:reviewer-api-key:salt:v1");
+const HKDF_REVIEWER_KEY_INFO = encoder.encode("tether:aes-256-gcm:reviewer-api-key:v1");
+
+async function deriveAes256GcmKey(secret: string): Promise<CryptoKey> {
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    "HKDF",
+    false,
+    ["deriveKey"],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: HKDF_REVIEWER_KEY_SALT,
+      info: HKDF_REVIEWER_KEY_INFO,
+    },
+    keyMaterial,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+/**
+ * Encrypts a UTF-8 secret with AES-256-GCM using a dedicated 256-bit key derived
+ * from `secret` via HKDF-SHA256 and a fresh random 96-bit IV per invocation.
+ *
+ * Output format: `v1.<base64url(iv)>.<base64url(ciphertext||tag)>`
+ */
+export async function encryptSecret(
+  plaintext: string,
+  secret: string,
+  aad?: string,
+): Promise<string> {
+  const key = await deriveAes256GcmKey(secret);
+  const iv = randomBytes(AES_GCM_IV_BYTES);
+  const algorithm = aad
+    ? { name: "AES-GCM" as const, iv, additionalData: encoder.encode(aad) }
+    : { name: "AES-GCM" as const, iv };
+  const ciphertext = new Uint8Array(
+    await crypto.subtle.encrypt(algorithm, key, encoder.encode(plaintext)),
+  );
+  return `${SECRET_CIPHERTEXT_VERSION}.${base64UrlEncode(iv)}.${base64UrlEncode(ciphertext)}`;
+}
+
+/**
+ * Decrypts a ciphertext produced by `encryptSecret`. Returns `null` on any
+ * format error, wrong key, wrong AAD, or authentication tag mismatch.
+ */
+export async function decryptSecret(
+  encoded: string,
+  secret: string,
+  aad?: string,
+): Promise<string | null> {
+  const parts = encoded.split(".");
+  if (parts.length !== 3 || parts[0] !== SECRET_CIPHERTEXT_VERSION) {
+    return null;
+  }
+  const iv = base64UrlDecode(parts[1]);
+  const ciphertext = base64UrlDecode(parts[2]);
+  if (!iv || iv.byteLength !== AES_GCM_IV_BYTES) {
+    return null;
+  }
+  if (!ciphertext || ciphertext.byteLength < AES_GCM_TAG_MIN_BYTES) {
+    return null;
+  }
+
+  try {
+    const key = await deriveAes256GcmKey(secret);
+    const algorithm = aad
+      ? { name: "AES-GCM" as const, iv, additionalData: encoder.encode(aad) }
+      : { name: "AES-GCM" as const, iv };
+    const plainBytes = await crypto.subtle.decrypt(algorithm, key, ciphertext);
+    return decoder.decode(plainBytes);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns a non-sensitive display hint for a saved API key (e.g. `...abcd`),
+ * never revealing the full key even for short values.
+ */
+export function maskApiKey(apiKey: string): string {
+  const trimmed = apiKey.trim();
+  if (trimmed.length >= 8) {
+    return `...${trimmed.slice(-4)}`;
+  }
+  if (trimmed.length >= 4) {
+    return `...${trimmed.slice(-2)}`;
+  }
+  return "...";
+}
+
+/**
+ * Defensively strips any occurrence of `secret` from error/diagnostic strings.
+ */
+export function redactSecret(text: string, secret: string | null | undefined): string {
+  if (!secret) {
+    return text;
+  }
+  return text.split(secret).join("[REDACTED]");
+}

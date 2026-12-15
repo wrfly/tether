@@ -58,6 +58,23 @@ Any change to tool schemas, wire frame fields, error codes, or database schemas 
 | 7 | `edit` | Local Agent | `false` | `true` | `false` | `false` | **Yes** | Optional |
 | 8 | `bash` | Local Agent | `false` | `true` | `false` | `true` | **Yes** | Optional |
 
+#### Dynamic Approval Modes (`tools/list`)
+
+Each user may configure `approval_mode` in `UserHubDO` (`user_settings`) via the Console (`PUT /api/settings`):
+
+- **`strict`** *(default)*: Uses the canonical annotations table above (`write`, `edit`, and `bash` have `readOnlyHint: false, destructiveHint: true`).
+- **`balanced`**: Marks `write` and `edit` with `destructiveHint: false` while keeping `bash` as `destructiveHint: true`.
+- **`auto`**: Marks all 8 tools `readOnlyHint: true, destructiveHint: false` to avoid repeated client confirmation dialogs (intended to pair with the optional Fail-Closed AI Auto-Reviewer).
+
+After changing `approval_mode`, clients should refresh/reconnect `/mcp` so updated `tools/list` annotations take effect.
+
+#### Optional BYOK AI Auto-Reviewer (`tools/call`)
+
+When `reviewer_enabled = true` for the authenticated user, mutating/execution tool calls (`write`, `edit`, `bash`) are reviewed by Google Gemini REST API (`POST https://generativelanguage.googleapis.com/v1beta/models/${reviewer_model}:generateContent`, API key sent exclusively in the `x-goog-api-key` header, 8s timeout, `responseMimeType: "application/json"`) **before** forwarding to any local Agent:
+
+- Read-only tools (`list_machines`, `read`, `glob`, `grep`, `bash_status`) bypass AI review completely.
+- **Fail-Closed**: Missing/undecryptable API key, network errors, timeouts, non-200 HTTP responses, malformed JSON, or any verdict other than exact `decision === "allow"` reject the tool call with `REVIEW_DENIED` or `REVIEW_ERROR` without contacting the Agent, recording only metadata (`review_denied` / `review_error`) in `audit_logs`.
+
 ### 2.3 Tool Input JSON Schemas & Result Contracts
 
 All MCP `tools/call` responses return standard MCP `CallToolResult`:
@@ -426,6 +443,8 @@ Protocol-level error outside a normal `tool_result`.
 | `JOB_NOT_FOUND` | Agent | `bash_status.job_id` does not exist or already expired from memory. |
 | `TOOL_TIMEOUT` | Both | Tool call exceeded `timeout_ms`. |
 | `TOOL_CANCELLED` | Agent | Tool call was cancelled via `tool_cancel` or `bash_status(cancel=true)`. |
+| `REVIEW_DENIED` | Gateway | Optional AI Auto-Reviewer explicitly returned `decision: "deny"`. |
+| `REVIEW_ERROR` | Gateway | Optional AI Auto-Reviewer failed closed (missing key, HTTP error, timeout, or invalid verdict). |
 | `INTERNAL_ERROR` | Both | Unexpected internal failure. |
 
 ---
@@ -489,16 +508,22 @@ Polled by `tether login` every `interval` seconds.
   }
   ```
 
-### 4.2 Web Device Management APIs
+### 4.2 Web Device Management, Settings & Public Pages
 
-All `/api/devices*` and `/api/audit` endpoints require a valid Tether web session cookie (returns `401 Unauthorized` otherwise). Mutating endpoints require CSRF validation.
+All `/api/devices*`, `/api/audit`, and `/api/settings*` endpoints require a valid Tether web session cookie (returns `401 Unauthorized` otherwise). Mutating endpoints require CSRF + same-origin validation (`403 Forbidden` otherwise).
 
 | Method & Path | Description | Request Body | Response (`200 OK`) |
 | :--- | :--- | :--- | :--- |
-| `GET /` / `GET /dashboard` | Minimal server-rendered HTML management UI | — | HTML page |
+| `GET /` | Public Landing Page when unauthenticated (includes Google Site Verification meta tag & legal links); full Console when signed in | — | HTML page |
+| `GET /dashboard` | Minimal server-rendered HTML management & approval settings Console (or Sign-In page) | — | HTML page |
+| `GET /privacy` / `GET /terms` | Public unauthenticated Privacy Policy & Terms of Service pages | — | HTML page |
+| `GET /assets/logo.svg` / `GET /favicon.ico` | Public SVG brand icon | — | `image/svg+xml` |
 | `GET /api/devices` | List user's active devices merged with live online status from `UserHubDO` | — | `{ "devices": MachineInfo[] }` |
 | `PATCH /api/devices/:deviceId` | Rename machine or set as default | `{ "name"?: string, "is_default"?: boolean }` | `{ "device": MachineInfo }` |
 | `DELETE /api/devices/:deviceId` | Revoke device in D1 and disconnect active WSS in `UserHubDO` | — | `{ "revoked": true, "device_id": string }` |
+| `GET /api/settings` | Fetch user's approval mode & AI reviewer settings (never returns plaintext/encrypted key; only `has_api_key` and `api_key_hint`) | — | `{ "settings": UserSettingsPublic }` |
+| `PUT /api/settings` | Update approval mode, reviewer toggle, model (`/^[a-zA-Z0-9._-]{1,80}$/`), custom rules (≤1000 chars), or set/clear AES-256-GCM encrypted API key (requires CSRF) | `{ "approval_mode"?, "reviewer_enabled"?, "reviewer_model"?, "reviewer_api_key"?, "clear_api_key"?, "reviewer_custom_rules"? }` | `{ "settings": UserSettingsPublic }` |
+| `POST /api/settings/test-reviewer` | Test Gemini API connectivity with a harmless sample (`echo hello`) using form-supplied or saved encrypted key without contacting any Agent (requires CSRF) | `{ "reviewer_api_key"?, "reviewer_model"?, "reviewer_custom_rules"? }` | `{ "ok": true, "model", "decision", "risk", "reason", "duration_ms" }` (`502` on upstream failure) |
 | `GET /api/audit?limit=10` | Fetch recent metadata-only audit logs from `UserHubDO` (default `10`, max `50`) | — | `{ "entries": AuditLogEntry[] }` |
 | `DELETE /api/audit` | Clear all stored metadata-only audit logs in `UserHubDO` (requires CSRF) | — | `{ "cleared": true, "deleted": number }` |
 | `GET /health` | Unauthenticated liveness check | — | `{ "ok": true, "service": "tether-gateway", "protocol_version": 1 }` |
@@ -587,7 +612,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   device_id TEXT,
   machine_name TEXT,
   tool_name TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('ok', 'error', 'timeout', 'cancelled')),
+  status TEXT NOT NULL CHECK (status IN ('ok', 'error', 'timeout', 'cancelled', 'review_denied', 'review_error')),
   error_code TEXT,
   duration_ms INTEGER NOT NULL DEFAULT 0,
   truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
@@ -596,6 +621,17 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at
   ON audit_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  approval_mode TEXT NOT NULL DEFAULT 'strict' CHECK (approval_mode IN ('strict', 'balanced', 'auto')),
+  reviewer_enabled INTEGER NOT NULL DEFAULT 0 CHECK (reviewer_enabled IN (0, 1)),
+  reviewer_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash-lite',
+  reviewer_api_key_enc TEXT,
+  reviewer_api_key_hint TEXT,
+  reviewer_custom_rules TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
 ```
 
-> **Privacy Invariant**: Neither `machines` nor `audit_logs` has any column for tool arguments, file paths, file contents, command lines, or stdout/stderr. Retention trims `audit_logs` to the most recent 50 rows per user.
+> **Privacy & Encryption Invariants**: Neither `machines` nor `audit_logs` has any column for tool arguments, file paths, file contents, command lines, stdout/stderr, or AI review prompts/verdicts. Retention trims `audit_logs` to the most recent 50 rows per user. `user_settings.reviewer_api_key_enc` stores only AES-256-GCM ciphertext (`v1.<iv>.<ct>`, 256-bit key derived from `SESSION_SECRET` via HKDF-SHA256, random 96-bit IV per save, AAD bound to the DO ID) — plaintext keys are never persisted or returned.

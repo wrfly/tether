@@ -21,11 +21,17 @@ import {
   handleDevicePatch,
   handleDevicesListGet,
   handleDeviceTokenPost,
+  handleHomeGet,
+  handlePrivacyGet,
+  handleSettingsGet,
+  handleSettingsPut,
+  handleSettingsTestReviewerPost,
+  handleTermsGet,
 } from "./device-api";
 import { getPublicOrigin, isLoopbackHostname, logEvent, type TetherEnv } from "./env";
 import { mcpApiHandler } from "./mcp";
 import { MCP_TOOLS, PROTOCOL_VERSION } from "./protocol";
-import { dashboardScriptResponse } from "./ui";
+import { dashboardScriptResponse, logoSvgResponse } from "./ui";
 
 export { UserHubDO } from "./user-hub";
 export type {
@@ -33,6 +39,8 @@ export type {
   InvokeToolResult,
   MachineSocketAttachment,
   RecordAuditInput,
+  ReviewerRuntimeConfig,
+  UpdateUserSettingsInput,
   UpsertMachineInput,
 } from "./user-hub";
 
@@ -131,14 +139,48 @@ const controlPlaneHandler: ExportedHandler<TetherEnv> & {
         return handleDeviceDecisionPost(request, env);
       }
 
-      // Same-origin dashboard script (no inline scripts allowed by CSP)
+      // Same-origin static assets (no inline scripts allowed by CSP)
       if (pathname === "/assets/dashboard.js" && method === "GET") {
         return dashboardScriptResponse();
       }
 
+      if ((pathname === "/assets/logo.svg" || pathname === "/favicon.ico") && method === "GET") {
+        return logoSvgResponse();
+      }
+
+      // Public landing & legal/compliance pages (unauthenticated 200 OK)
+      if (pathname === "/" && method === "GET") {
+        return handleHomeGet(request, env);
+      }
+
+      if (pathname === "/privacy" && method === "GET") {
+        return handlePrivacyGet(request, env);
+      }
+
+      if (pathname === "/terms" && method === "GET") {
+        return handleTermsGet(request, env);
+      }
+
       // Web Device Management Console & authenticated APIs
-      if ((pathname === "/" || pathname === "/dashboard") && method === "GET") {
+      if (pathname === "/dashboard" && method === "GET") {
         return handleDashboardGet(request, env);
+      }
+
+      if (pathname === "/api/settings") {
+        if (method === "GET") return handleSettingsGet(request, env);
+        if (method === "PUT") return handleSettingsPut(request, env);
+        return new Response("Method Not Allowed", {
+          status: 405,
+          headers: { Allow: "GET, PUT" },
+        });
+      }
+
+      if (pathname === "/api/settings/test-reviewer") {
+        if (method === "POST") return handleSettingsTestReviewerPost(request, env);
+        return new Response("Method Not Allowed", {
+          status: 405,
+          headers: { Allow: "POST" },
+        });
       }
 
       if (pathname === "/api/devices" && method === "GET") {

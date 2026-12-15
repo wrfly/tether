@@ -40,7 +40,7 @@ Deployed as a single Cloudflare Worker (`tether-gateway`) with four bindings:
    - Hosts all active Agent WebSocket connections for that user using the **WebSocket Hibernation API**.
    - Routes MCP tool calls from `/mcp` to the target machine's WebSocket and correlates `call_id` responses.
    - Answers `list_machines` directly from its live WebSocket set + SQLite `machines` table without waking idle Agents.
-   - Stores per-user machine state (`machines`) and metadata-only `audit_logs` in DO SQLite.
+   - Stores per-user machine state (`machines`), per-user approval/reviewer settings (`user_settings` with AES-256-GCM encrypted BYOK Gemini API key), and metadata-only `audit_logs` in DO SQLite.
 4. **Secrets & Vars**:
    - Secrets (`wrangler secret put`): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `SESSION_SECRET`.
    - Non-secret `vars`: `GATEWAY_PUBLIC_URL` (optional override; falls back to request origin).
@@ -242,7 +242,8 @@ If the same `device_id` reconnects while an older stale WebSocket is still attac
 
 | Threat | Mitigation |
 | :--- | :--- |
-| **Prompt Injection forcing silent destructive action** | All mutating/execution tools (`write`, `edit`, `bash`) declare `readOnlyHint: false, destructiveHint: true` and require a visible `reason` + explicit `path`/`command`, forcing Gemini's native user confirmation dialog. |
+| **Prompt Injection forcing silent destructive action** | By default (`strict`), all mutating/execution tools (`write`, `edit`, `bash`) declare `readOnlyHint: false, destructiveHint: true` and require a visible `reason` + explicit `path`/`command`, forcing Gemini's native confirmation dialog. Users who switch to `balanced` or `auto` can enable the independent Fail-Closed BYOK Gemini AI Auto-Reviewer (`worker/src/reviewer.ts`), which isolates untrusted tool arguments in `<untrusted_tool_call>` blocks and rejects on any deny verdict, timeout, HTTP error, or malformed JSON before reaching the Agent. |
+| **Stored BYOK Gemini API key exposure** | User-provided Gemini API keys are encrypted before SQLite storage with AES-256-GCM (256-bit key derived from `SESSION_SECRET` via HKDF-SHA256, fresh 96-bit IV per save, AAD bound to the per-user DO ID), never echoed in API responses or HTML, sent strictly via the `x-goog-api-key` header (never URL query), and redacted from error diagnostics. |
 | **Path traversal / symlink escape outside `--dir`** | Agent resolves `--dir` at startup via `filepath.EvalSymlinks`. Every target path is joined/resolved, canonicalized with `EvalSymlinks` (walking up to the nearest existing ancestor for not-yet-created paths in `write`), and verified with `filepath.Rel(root, target)` ensuring no `..` prefix. |
 | **Cloud data breach exposing user code / shell output** | Cloud gateway performs in-memory relay only. Worker logs are structured JSON containing request metadata only (never tool arguments or results). DO SQLite `audit_logs` stores only timestamps, machine/tool names, status, error code, duration, and truncated flag. |
 | **Stolen or leaked device token** | Per-machine 256-bit random tokens; D1 stores only `SHA-256` hash (`crypto.subtle.digest`); constant-time comparisons for secrets; instant per-device revocation closes active WSS immediately. |

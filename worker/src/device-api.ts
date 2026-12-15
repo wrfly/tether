@@ -8,6 +8,7 @@ import {
   normalizeUserCode,
   parseCookies,
   randomBase64Url,
+  redactSecret,
   sha256Hex,
   verifyCsrf,
 } from "./crypto";
@@ -23,14 +24,20 @@ import {
   updateDeviceForUser,
 } from "./db";
 import { getPublicOrigin, isDevMode, logEvent, type TetherEnv } from "./env";
-import type {
-  DeviceCodeRequest,
-  DeviceCodeResponse,
-  DeviceTokenErrorResponse,
-  DeviceTokenRequest,
-  DeviceTokenResponse,
-  MachineInfo,
+import {
+  isApprovalMode,
+  isValidReviewerModel,
+  MAX_REVIEWER_API_KEY_LENGTH,
+  MAX_REVIEWER_CUSTOM_RULES_LENGTH,
+  type ApprovalMode,
+  type DeviceCodeRequest,
+  type DeviceCodeResponse,
+  type DeviceTokenErrorResponse,
+  type DeviceTokenRequest,
+  type DeviceTokenResponse,
+  type MachineInfo,
 } from "./protocol";
+import { reviewToolCall } from "./reviewer";
 import {
   htmlResponse,
   renderDashboardPage,
@@ -38,9 +45,12 @@ import {
   renderDeviceEntryPage,
   renderDeviceResultPage,
   renderErrorPage,
+  renderLandingPage,
+  renderPrivacyPage,
   renderSignInPage,
+  renderTermsPage,
 } from "./ui";
-import { DEFAULT_AUDIT_LIMIT, MAX_AUDIT_ROWS } from "./user-hub";
+import { DEFAULT_AUDIT_LIMIT, MAX_AUDIT_ROWS, type UpdateUserSettingsInput } from "./user-hub";
 
 const MAX_DEVICE_NAME_LENGTH = 64;
 
@@ -395,7 +405,81 @@ async function getMergedUserDevices(
 }
 
 /**
- * GET / and GET /dashboard — Web Device Management Console (or Sign-In page).
+ * GET / — Public Landing Page for unauthenticated visitors (Google OAuth Brand
+ * Verification compliant), or full Web Device Console for signed-in users.
+ */
+export async function handleHomeGet(
+  request: Request,
+  env: TetherEnv,
+): Promise<Response> {
+  const session = await getAuthenticatedSession(request, env);
+  if (!session) {
+    return htmlResponse(
+      renderLandingPage({
+        publicOrigin: getPublicOrigin(request, env),
+      }),
+    );
+  }
+  return renderAuthenticatedDashboardResponse(request, env, session);
+}
+
+/**
+ * GET /privacy — Public Privacy Policy page (no authentication required).
+ */
+export function handlePrivacyGet(request: Request, env: TetherEnv): Response {
+  return htmlResponse(
+    renderPrivacyPage({
+      publicOrigin: getPublicOrigin(request, env),
+    }),
+  );
+}
+
+/**
+ * GET /terms — Public Terms of Service page (no authentication required).
+ */
+export function handleTermsGet(request: Request, env: TetherEnv): Response {
+  return htmlResponse(
+    renderTermsPage({
+      publicOrigin: getPublicOrigin(request, env),
+    }),
+  );
+}
+
+async function renderAuthenticatedDashboardResponse(
+  request: Request,
+  env: TetherEnv,
+  session: { userId: string; email: string | null; name: string | null },
+): Promise<Response> {
+  const { csrfToken, setCookieHeader } = ensureCsrfToken(request, env);
+  const headers = new Headers();
+  if (setCookieHeader) {
+    headers.append("Set-Cookie", setCookieHeader);
+  }
+
+  const hub = env.USER_HUB.getByName(session.userId);
+  const [devices, audits, settings] = await Promise.all([
+    getMergedUserDevices(session.userId, env),
+    hub.getAuditLogs(DEFAULT_AUDIT_LIMIT),
+    hub.getSettings(),
+  ]);
+
+  return htmlResponse(
+    renderDashboardPage({
+      userEmail: session.email ?? session.userId,
+      userName: session.name,
+      publicOrigin: getPublicOrigin(request, env),
+      csrfToken,
+      devices,
+      audits,
+      settings,
+    }),
+    200,
+    headers,
+  );
+}
+
+/**
+ * GET /dashboard — Web Device Management Console (or Sign-In page).
  */
 export async function handleDashboardGet(
   request: Request,
@@ -413,29 +497,7 @@ export async function handleDashboardGet(
     );
   }
 
-  const { csrfToken, setCookieHeader } = ensureCsrfToken(request, env);
-  const headers = new Headers();
-  if (setCookieHeader) {
-    headers.append("Set-Cookie", setCookieHeader);
-  }
-
-  const [devices, audits] = await Promise.all([
-    getMergedUserDevices(session.userId, env),
-    env.USER_HUB.getByName(session.userId).getAuditLogs(DEFAULT_AUDIT_LIMIT),
-  ]);
-
-  return htmlResponse(
-    renderDashboardPage({
-      userEmail: session.email ?? session.userId,
-      userName: session.name,
-      publicOrigin: getPublicOrigin(request, env),
-      csrfToken,
-      devices,
-      audits,
-    }),
-    200,
-    headers,
-  );
+  return renderAuthenticatedDashboardResponse(request, env, session);
 }
 
 /**
@@ -632,5 +694,358 @@ export async function handleAuditDelete(
   return Response.json(
     { cleared: true, deleted },
     { headers: { "Cache-Control": "no-store" } },
+  );
+}
+
+function validateApiKeyInput(raw: string): { ok: true; key: string } | { ok: false; message: string } {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_REVIEWER_API_KEY_LENGTH) {
+    return {
+      ok: false,
+      message: `reviewer_api_key must be 1..${MAX_REVIEWER_API_KEY_LENGTH} characters`,
+    };
+  }
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    return {
+      ok: false,
+      message: "reviewer_api_key must not contain whitespace or control characters",
+    };
+  }
+  return { ok: true, key: trimmed };
+}
+
+/**
+ * GET /api/settings — Returns the authenticated user's approval mode & AI reviewer settings.
+ * Never returns plaintext or encrypted API keys (only `has_api_key` and masked `api_key_hint`).
+ */
+export async function handleSettingsGet(
+  request: Request,
+  env: TetherEnv,
+): Promise<Response> {
+  const session = await getAuthenticatedSession(request, env);
+  if (!session) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+
+  const settings = await env.USER_HUB.getByName(session.userId).getSettings();
+  return Response.json({ settings }, { headers: { "Cache-Control": "no-store" } });
+}
+
+/**
+ * PUT /api/settings — Updates per-user approval mode and BYOK AI auto-reviewer settings.
+ * Enforces session auth, same-origin check, and double-submit CSRF token.
+ */
+export async function handleSettingsPut(
+  request: Request,
+  env: TetherEnv,
+): Promise<Response> {
+  const session = await getAuthenticatedSession(request, env);
+  if (!session) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+
+  const publicOrigin = getPublicOrigin(request, env);
+  const csrfOk = await verifyCsrf(request, publicOrigin, request.headers.get("X-CSRF-Token"));
+  if (!csrfOk) {
+    return Response.json({ error: "invalid_csrf" }, { status: 403 });
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    const parsed = (await request.json()) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Expected JSON object");
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return Response.json(
+      { error: "invalid_request", message: "Invalid JSON body" },
+      { status: 400, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  const updates: UpdateUserSettingsInput = {};
+
+  if (body.approval_mode !== undefined) {
+    if (!isApprovalMode(body.approval_mode)) {
+      return Response.json(
+        { error: "invalid_request", message: "approval_mode must be 'strict', 'balanced', or 'auto'" },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    updates.approval_mode = body.approval_mode as ApprovalMode;
+  }
+
+  if (body.reviewer_enabled !== undefined) {
+    if (typeof body.reviewer_enabled !== "boolean") {
+      return Response.json(
+        { error: "invalid_request", message: "reviewer_enabled must be boolean" },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    updates.reviewer_enabled = body.reviewer_enabled;
+  }
+
+  if (body.reviewer_model !== undefined) {
+    if (typeof body.reviewer_model !== "string") {
+      return Response.json(
+        { error: "invalid_request", message: "reviewer_model must be a string" },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    const trimmedModel = body.reviewer_model.trim();
+    if (!isValidReviewerModel(trimmedModel)) {
+      return Response.json(
+        {
+          error: "invalid_request",
+          message: "reviewer_model must match /^[a-zA-Z0-9._-]{1,80}$/ without '..'",
+        },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    updates.reviewer_model = trimmedModel;
+  }
+
+  if (body.reviewer_custom_rules !== undefined) {
+    if (typeof body.reviewer_custom_rules !== "string") {
+      return Response.json(
+        { error: "invalid_request", message: "reviewer_custom_rules must be a string" },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (body.reviewer_custom_rules.length > MAX_REVIEWER_CUSTOM_RULES_LENGTH) {
+      return Response.json(
+        {
+          error: "invalid_request",
+          message: `reviewer_custom_rules exceeds maximum length of ${MAX_REVIEWER_CUSTOM_RULES_LENGTH} characters`,
+        },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    updates.reviewer_custom_rules = body.reviewer_custom_rules;
+  }
+
+  if (body.clear_api_key !== undefined) {
+    if (typeof body.clear_api_key !== "boolean") {
+      return Response.json(
+        { error: "invalid_request", message: "clear_api_key must be boolean" },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (body.clear_api_key) {
+      updates.clear_api_key = true;
+    }
+  }
+
+  let keyAction: "updated" | "cleared" | "unchanged" = updates.clear_api_key
+    ? "cleared"
+    : "unchanged";
+
+  if (body.reviewer_api_key !== undefined) {
+    if (typeof body.reviewer_api_key !== "string") {
+      return Response.json(
+        { error: "invalid_request", message: "reviewer_api_key must be a string" },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (body.reviewer_api_key.trim().length > 0) {
+      if (updates.clear_api_key) {
+        return Response.json(
+          { error: "invalid_request", message: "Cannot set reviewer_api_key and clear_api_key simultaneously" },
+          { status: 400, headers: { "Cache-Control": "no-store" } },
+        );
+      }
+      const keyCheck = validateApiKeyInput(body.reviewer_api_key);
+      if (!keyCheck.ok) {
+        return Response.json(
+          { error: "invalid_request", message: keyCheck.message },
+          { status: 400, headers: { "Cache-Control": "no-store" } },
+        );
+      }
+      updates.reviewer_api_key = keyCheck.key;
+      keyAction = "updated";
+    }
+  }
+
+  const settings = await env.USER_HUB.getByName(session.userId).updateSettings(updates);
+
+  logEvent("info", "user_settings_updated", {
+    user_id: session.userId,
+    approval_mode: settings.approval_mode,
+    reviewer_enabled: settings.reviewer_enabled,
+    reviewer_model: settings.reviewer_model,
+    has_api_key: settings.has_api_key,
+    key_action: keyAction,
+  });
+
+  return Response.json({ settings }, { headers: { "Cache-Control": "no-store" } });
+}
+
+/**
+ * POST /api/settings/test-reviewer — Tests Gemini API connectivity and JSON verdict
+ * formatting using a harmless read-only sample (`echo hello`), without contacting any
+ * local Agent and without persisting or echoing any API key.
+ */
+export async function handleSettingsTestReviewerPost(
+  request: Request,
+  env: TetherEnv,
+): Promise<Response> {
+  const session = await getAuthenticatedSession(request, env);
+  if (!session) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+
+  const publicOrigin = getPublicOrigin(request, env);
+  const csrfOk = await verifyCsrf(request, publicOrigin, request.headers.get("X-CSRF-Token"));
+  if (!csrfOk) {
+    return Response.json({ error: "invalid_csrf" }, { status: 403 });
+  }
+
+  let body: Record<string, unknown> = {};
+  const rawBody = await request.text();
+  if (rawBody.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(rawBody) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Expected JSON object");
+      }
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return Response.json(
+        { ok: false, error: "invalid_request", message: "Invalid JSON body" },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+  }
+
+  const hub = env.USER_HUB.getByName(session.userId);
+  const savedCfg = await hub.getReviewerRuntimeConfig({ decryptKey: true });
+
+  let model = savedCfg.reviewer_model;
+  if (body.reviewer_model !== undefined) {
+    if (typeof body.reviewer_model !== "string" || !isValidReviewerModel(body.reviewer_model.trim())) {
+      return Response.json(
+        {
+          ok: false,
+          error: "invalid_request",
+          message: "reviewer_model must match /^[a-zA-Z0-9._-]{1,80}$/ without '..'",
+        },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    model = body.reviewer_model.trim();
+  }
+
+  let customRules = savedCfg.reviewer_custom_rules;
+  if (body.reviewer_custom_rules !== undefined) {
+    if (
+      typeof body.reviewer_custom_rules !== "string" ||
+      body.reviewer_custom_rules.length > MAX_REVIEWER_CUSTOM_RULES_LENGTH
+    ) {
+      return Response.json(
+        {
+          ok: false,
+          error: "invalid_request",
+          message: `reviewer_custom_rules must be a string up to ${MAX_REVIEWER_CUSTOM_RULES_LENGTH} characters`,
+        },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    customRules = body.reviewer_custom_rules;
+  }
+
+  let apiKey: string | null = null;
+  if (body.reviewer_api_key !== undefined) {
+    if (typeof body.reviewer_api_key !== "string") {
+      return Response.json(
+        { ok: false, error: "invalid_request", message: "reviewer_api_key must be a string" },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (body.reviewer_api_key.trim().length > 0) {
+      const keyCheck = validateApiKeyInput(body.reviewer_api_key);
+      if (!keyCheck.ok) {
+        return Response.json(
+          { ok: false, error: "invalid_request", message: keyCheck.message },
+          { status: 400, headers: { "Cache-Control": "no-store" } },
+        );
+      }
+      apiKey = keyCheck.key;
+    }
+  }
+
+  if (!apiKey) {
+    if (!savedCfg.has_api_key) {
+      return Response.json(
+        {
+          ok: false,
+          error: "missing_api_key",
+          message: "No Gemini API key provided or saved. Enter an API key or save one first.",
+        },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (savedCfg.decrypt_error || !savedCfg.api_key) {
+      return Response.json(
+        {
+          ok: false,
+          error: "decrypt_error",
+          message: "Could not decrypt saved Gemini API key. Please re-save your API key.",
+        },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    apiKey = savedCfg.api_key;
+  }
+
+  const review = await reviewToolCall({
+    tool: "bash",
+    args: {
+      command: "echo hello",
+      reason: "Harmless connectivity test for Tether AI auto-reviewer",
+    },
+    model,
+    apiKey,
+    customRules,
+  });
+
+  if (review.allowed || review.status === "review_denied") {
+    logEvent("info", "reviewer_test_succeeded", {
+      user_id: session.userId,
+      model,
+      decision: review.decision ?? "deny",
+      risk: review.risk ?? null,
+      duration_ms: review.durationMs,
+    });
+    return Response.json(
+      {
+        ok: true,
+        model,
+        decision: review.decision,
+        risk: review.risk,
+        reason: redactSecret(review.reason, apiKey),
+        duration_ms: review.durationMs,
+      },
+      { status: 200, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  logEvent("warn", "reviewer_test_failed", {
+    user_id: session.userId,
+    model,
+    error_code: review.errorCode,
+    http_status: review.httpStatus ?? null,
+    duration_ms: review.durationMs,
+  });
+
+  return Response.json(
+    {
+      ok: false,
+      model,
+      error: review.errorCode,
+      message: redactSecret(review.message, apiKey),
+      duration_ms: review.durationMs,
+    },
+    { status: 502, headers: { "Cache-Control": "no-store" } },
   );
 }
