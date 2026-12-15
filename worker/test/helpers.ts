@@ -72,6 +72,12 @@ export async function withMockedFetch<T>(
 ): Promise<T> {
   const realFetch = globalThis.fetch;
   const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    // Validate RequestInit against the real workerd Request constructor so
+    // unsupported options (e.g. `redirect: "error"` without compat flag) fail
+    // in unit tests instead of only in production Workers.
+    if (init !== undefined && (typeof input === "string" || input instanceof URL)) {
+      new Request(input, init);
+    }
     const url =
       typeof input === "string"
         ? input

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { redactSecret } from "./crypto";
 import { logEvent, type OAuthUserProps, type TetherEnv } from "./env";
 import {
   ERROR_CODES,
@@ -325,6 +326,9 @@ async function handleSingleRpcMessage(
               model: reviewerCfg.reviewer_model,
               duration_ms: review.durationMs,
               http_status: review.httpStatus ?? null,
+              ...(review.status === "review_error"
+                ? { reason: redactSecret(review.reason, reviewerCfg.api_key) }
+                : {}),
             });
             return rpcResult(id, mcpToolError(review.errorCode, review.message));
           }

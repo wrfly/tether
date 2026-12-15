@@ -11,6 +11,10 @@ export const MAX_REVIEWABLE_BASH_COMMAND_CHARS = 32_768; // 32 KiB hard cap — 
 export const MAX_REVIEWABLE_MUTATION_PAYLOAD_CHARS = 65_536; // 64 KiB full-inspection cap — never blind-allow truncated payloads
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 const MAX_REASON_LENGTH = 300;
+const MAX_ERROR_DETAIL_LENGTH = 180;
+const MAX_ERROR_BODY_BYTES = 8_192;
+const GOOGLE_API_KEY_PATTERN = /\bAIza[0-9A-Za-z_-]{10,}\b/g;
+const QUERY_KEY_PARAM_PATTERN = /([?&]key=)[^&\s"']+/gi;
 
 export type ReviewRiskLevel = "low" | "medium" | "high";
 export type ReviewDecision = "allow" | "deny";
@@ -114,8 +118,112 @@ function buildReviewerUserMessage(
   return sections.join("\n\n");
 }
 
+function redactSensitiveTokens(raw: string, apiKey: string): string {
+  let text = redactSecret(raw, apiKey);
+  const encodedKey = apiKey ? encodeURIComponent(apiKey) : "";
+  if (encodedKey && encodedKey !== apiKey) {
+    text = redactSecret(text, encodedKey);
+  }
+  return text
+    .replace(GOOGLE_API_KEY_PATTERN, "[REDACTED]")
+    .replace(QUERY_KEY_PARAM_PATTERN, "$1[REDACTED]");
+}
+
+function sanitizeDiagnosticDetail(raw: string, apiKey: string): string {
+  return redactSensitiveTokens(raw, apiKey)
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_ERROR_DETAIL_LENGTH);
+}
+
+function formatFetchErrorDetail(err: unknown, apiKey: string): string {
+  let raw = "";
+  if (err instanceof Error) {
+    const name = err.name?.trim() ?? "";
+    const message = err.message?.trim() ?? "";
+    if (name && name !== "Error" && message && !message.startsWith(`${name}:`)) {
+      raw = `${name}: ${message}`;
+    } else {
+      raw = message || name;
+    }
+  } else if (typeof err === "string") {
+    raw = err;
+  } else if (err !== null && err !== undefined) {
+    raw = String(err);
+  }
+  return sanitizeDiagnosticDetail(raw, apiKey);
+}
+
+async function extractGoogleJsonErrorDetail(
+  response: Response,
+  apiKey: string,
+): Promise<string> {
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (!contentType.includes("application/json")) {
+    await response.body?.cancel().catch(() => undefined);
+    return "";
+  }
+
+  let rawText = "";
+  try {
+    const reader = response.body?.getReader();
+    if (!reader) {
+      return "";
+    }
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    while (totalBytes < MAX_ERROR_BODY_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value) {
+        const remaining = MAX_ERROR_BODY_BYTES - totalBytes;
+        chunks.push(value.byteLength > remaining ? value.subarray(0, remaining) : value);
+        totalBytes += Math.min(value.byteLength, remaining);
+      }
+    }
+    await reader.cancel().catch(() => undefined);
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    rawText = new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(merged);
+  } catch {
+    await response.body?.cancel().catch(() => undefined);
+    return "";
+  }
+
+  if (!rawText.trim()) {
+    return "";
+  }
+
+  try {
+    const parsed = JSON.parse(rawText) as {
+      error?: { status?: unknown; message?: unknown };
+    };
+    const errObj = parsed?.error;
+    if (!errObj || typeof errObj !== "object") {
+      return "";
+    }
+    const status = typeof errObj.status === "string" ? errObj.status.trim() : "";
+    const message = typeof errObj.message === "string" ? errObj.message.trim() : "";
+    const combined = status && message ? `${status}: ${message}` : message || status;
+    return sanitizeDiagnosticDetail(combined, apiKey);
+  } catch {
+    return "";
+  }
+}
+
+function formatFailClosedMessage(reason: string): string {
+  return `AI auto-reviewer failed closed: ${reason.endsWith(".") ? reason : `${reason}.`}`;
+}
+
 function sanitizeReason(raw: string, apiKey: string): string {
-  const cleaned = redactSecret(raw, apiKey)
+  const cleaned = redactSensitiveTokens(raw, apiKey)
     .replace(/[\x00-\x1f\x7f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -343,7 +451,11 @@ export async function reviewToolCall(
         "x-goog-api-key": apiKey,
       },
       body: JSON.stringify(requestBody),
-      redirect: "error",
+      // Cloudflare Workers workerd rejects `redirect: "error"` unless the
+      // `fetch_redirect_error` compatibility flag is set. Use `"manual"` so
+      // redirects are never followed (preventing x-goog-api-key forwarding)
+      // and explicitly fail-closed on any 3xx status below.
+      redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
@@ -353,25 +465,44 @@ export async function reviewToolCall(
       (err.name === "TimeoutError" ||
         err.name === "AbortError" ||
         /timeout|aborted/i.test(err.message));
-    const reason = isTimeout
-      ? `Gemini reviewer request timed out after ${timeoutMs}ms`
-      : "Gemini reviewer network request failed";
+    let reason: string;
+    if (isTimeout) {
+      reason = `Gemini reviewer request timed out after ${timeoutMs}ms`;
+    } else {
+      const detail = formatFetchErrorDetail(err, apiKey);
+      reason = detail
+        ? `Gemini reviewer network request failed (${detail})`
+        : "Gemini reviewer network request failed";
+    }
     return {
       allowed: false,
       status: "review_error",
       errorCode: ERROR_CODES.REVIEW_ERROR,
       reason,
-      message: `AI auto-reviewer failed closed: ${reason}.`,
+      message: formatFailClosedMessage(reason),
       durationMs,
     };
   }
 
   const durationMs = Date.now() - startedAt;
 
-  if (!response.ok) {
-    // Drain/cancel body to avoid hanging connections in workerd without leaking upstream details.
+  if (response.status >= 300 && response.status < 400) {
     await response.body?.cancel().catch(() => undefined);
-    const reason =
+    const reason = `Gemini API returned unexpected redirect (HTTP ${response.status})`;
+    return {
+      allowed: false,
+      status: "review_error",
+      errorCode: ERROR_CODES.REVIEW_ERROR,
+      reason,
+      message: formatFailClosedMessage(reason),
+      durationMs,
+      httpStatus: response.status,
+    };
+  }
+
+  if (!response.ok) {
+    const detail = await extractGoogleJsonErrorDetail(response, apiKey);
+    const baseReason =
       response.status === 401 || response.status === 403
         ? `Gemini API authentication failed (HTTP ${response.status})`
         : response.status === 404
@@ -379,12 +510,13 @@ export async function reviewToolCall(
           : response.status === 429
             ? "Gemini API rate limit or quota exceeded (HTTP 429)"
             : `Gemini API returned HTTP ${response.status}`;
+    const reason = detail ? `${baseReason}: ${detail}` : baseReason;
     return {
       allowed: false,
       status: "review_error",
       errorCode: ERROR_CODES.REVIEW_ERROR,
       reason,
-      message: `AI auto-reviewer failed closed: ${reason}.`,
+      message: formatFailClosedMessage(reason),
       durationMs,
       httpStatus: response.status,
     };

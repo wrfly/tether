@@ -1110,6 +1110,7 @@ export async function handleSettingsTestReviewerPost(
     error_code: review.errorCode,
     http_status: review.httpStatus ?? null,
     duration_ms: review.durationMs,
+    reason: redactSecret(review.reason, apiKey),
   });
 
   return Response.json(

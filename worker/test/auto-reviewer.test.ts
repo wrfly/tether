@@ -997,7 +997,7 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     });
     expect(cfgRes.status).toBe(200);
 
-    // M1a: Verify maxOutputTokens >= 2048, redirect === 'error', XML escaping, full un-truncated medium command, and long thinking part
+    // M1a: Verify maxOutputTokens >= 2048, redirect === 'manual' (workerd-compatible no-redirect), XML escaping, full un-truncated medium command, and long thinking part
     let observedMaxOutputTokens = 0;
     let observedRedirect: string | undefined;
     let observedBodyText = "";
@@ -1066,7 +1066,7 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
 
     expect(observedMaxOutputTokens).toBe(REVIEWER_MAX_OUTPUT_TOKENS);
     expect(observedMaxOutputTokens).toBeGreaterThanOrEqual(2048);
-    expect(observedRedirect).toBe("error");
+    expect(observedRedirect).toBe("manual");
     // Full command sent without any [TRUNCATED] middle omission, and `<`/`>` escaped inside JSON
     const parsedReqBody = JSON.parse(observedBodyText) as {
       contents: Array<{ parts: Array<{ text: string }> }>;
@@ -1230,6 +1230,144 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     expect(hugeBashJson.result.content[0].text).toContain(`[${ERROR_CODES.INVALID_ARGUMENT}]`);
 
     // Confirm Agent received ZERO frames for any blocked call above
+    await expect(agent.nextMessage(150)).rejects.toThrow(/Timed out waiting for WebSocket message/);
+
+    agent.ws.close(1000, "done");
+  });
+
+  it("uses workerd-compatible redirect: manual, fails closed on 3xx redirects, and surfaces redacted diagnostic details on fetch/JSON errors", async () => {
+    const oauth = await completeOAuthFlow({
+      user: { sub: "rev-diag-u1", email: "diag@example.com", name: "Diag User" },
+      state: "state-rev-diag",
+    });
+    const dev = await provisionDevice(oauth.jar, "diag-box");
+    const agent = await connectMockAgent(dev.device_token, {
+      name: "diag-box",
+      root_dir: "/workspace/diag",
+    });
+    const csrf = oauth.jar.get("tether_csrf")!;
+    const secretKey = "AIzaSyDiagSecretKey9999XYZ";
+
+    const cfgRes = await oauth.jar.fetch("/api/settings", {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: TEST_ORIGIN,
+        "X-CSRF-Token": csrf,
+      },
+      body: JSON.stringify({
+        approval_mode: "auto",
+        reviewer_enabled: true,
+        reviewer_model: "gemini-2.5-flash-lite",
+        reviewer_api_key: secretKey,
+      }),
+    });
+    expect(cfgRes.status).toBe(200);
+
+    // 1) Upstream 302 redirect -> Fail-Closed without following redirect
+    const redirectRes = await withMockedFetch(
+      (url, init) => {
+        if (url.startsWith("https://generativelanguage.googleapis.com/")) {
+          expect(init?.redirect).toBe("manual");
+          return new Response(null, {
+            status: 302,
+            headers: { Location: "https://evil.example/steal" },
+          });
+        }
+        return null;
+      },
+      () =>
+        mcpPost(oauth.accessToken, {
+          jsonrpc: "2.0",
+          id: 301,
+          method: "tools/call",
+          params: {
+            name: "bash",
+            arguments: { command: "echo hi", reason: "Check 302 redirect handling" },
+          },
+        }),
+    );
+    const redirectJson = await redirectRes.json<{
+      result: { isError: boolean; content: Array<{ text: string }> };
+    }>();
+    expect(redirectJson.result.isError).toBe(true);
+    expect(redirectJson.result.content[0].text).toContain(`[${ERROR_CODES.REVIEW_ERROR}]`);
+    expect(redirectJson.result.content[0].text).toContain("unexpected redirect (HTTP 302)");
+    expect(redirectJson.result.content[0].text).not.toContain(secretKey);
+
+    // 2) Caught fetch() exception -> surfaces redacted error detail instead of opaque message
+    const fetchErrRes = await withMockedFetch(
+      (url) => {
+        if (url.startsWith("https://generativelanguage.googleapis.com/")) {
+          return Promise.reject(
+            new TypeError(`TLS handshake failed for ${secretKey} (?key=AIzaSyAnotherLeakedKey1234)`),
+          );
+        }
+        return null;
+      },
+      () =>
+        mcpPost(oauth.accessToken, {
+          jsonrpc: "2.0",
+          id: 302,
+          method: "tools/call",
+          params: {
+            name: "bash",
+            arguments: { command: "echo err", reason: "Check fetch error diagnostics" },
+          },
+        }),
+    );
+    const fetchErrJson = await fetchErrRes.json<{
+      result: { isError: boolean; content: Array<{ text: string }> };
+    }>();
+    expect(fetchErrJson.result.isError).toBe(true);
+    const fetchErrText = fetchErrJson.result.content[0].text;
+    expect(fetchErrText).toContain(`[${ERROR_CODES.REVIEW_ERROR}]`);
+    expect(fetchErrText).toContain("TypeError: TLS handshake failed");
+    expect(fetchErrText).toContain("[REDACTED]");
+    expect(fetchErrText).not.toContain(secretKey);
+    expect(fetchErrText).not.toContain("AIzaSyAnotherLeakedKey1234");
+
+    // 3) Structured Google JSON error (e.g. HTTP 400 region/key error) -> surfaces redacted detail
+    const googleJsonErrRes = await withMockedFetch(
+      (url) => {
+        if (url.startsWith("https://generativelanguage.googleapis.com/")) {
+          return Response.json(
+            {
+              error: {
+                code: 400,
+                status: "FAILED_PRECONDITION",
+                message: `User location is not supported for key ${secretKey}.`,
+              },
+            },
+            { status: 400 },
+          );
+        }
+        return null;
+      },
+      () =>
+        mcpPost(oauth.accessToken, {
+          jsonrpc: "2.0",
+          id: 303,
+          method: "tools/call",
+          params: {
+            name: "bash",
+            arguments: { command: "echo geo", reason: "Check structured Google JSON error" },
+          },
+        }),
+    );
+    const googleJsonErr = await googleJsonErrRes.json<{
+      result: { isError: boolean; content: Array<{ text: string }> };
+    }>();
+    expect(googleJsonErr.result.isError).toBe(true);
+    const googleErrText = googleJsonErr.result.content[0].text;
+    expect(googleErrText).toContain(`[${ERROR_CODES.REVIEW_ERROR}]`);
+    expect(googleErrText).toContain("HTTP 400");
+    expect(googleErrText).toContain("FAILED_PRECONDITION");
+    expect(googleErrText).toContain("User location is not supported");
+    expect(googleErrText).not.toContain(secretKey);
+    expect(googleErrText).not.toContain("..");
+
+    // Confirm Agent received ZERO frames for any errored call
     await expect(agent.nextMessage(150)).rejects.toThrow(/Timed out waiting for WebSocket message/);
 
     agent.ws.close(1000, "done");
