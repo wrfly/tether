@@ -9,10 +9,22 @@ export function escapeHtml(input: string): string {
     .replace(/'/g, "&#39;");
 }
 
+export interface HtmlResponseOptions {
+  /**
+   * Omit CSP `form-action` on OAuth consent pages whose `<form method="POST">`
+   * legitimately resolves to a 302 redirect to a third-party `redirect_uri`
+   * (and its downstream redirect hops, e.g. `oauth-redirect.googleusercontent.com`
+   * -> `gemini.google.com`). Chromium enforces `form-action` across the entire
+   * post-submit redirect chain and silently blocks the OAuth callback if set to `'self'`.
+   */
+  allowCrossOriginFormRedirect?: boolean;
+}
+
 export function htmlResponse(
   html: string,
   status = 200,
   extraHeaders?: HeadersInit,
+  options?: HtmlResponseOptions,
 ): Response {
   const headers = new Headers(extraHeaders);
   headers.set("Content-Type", "text/html; charset=utf-8");
@@ -20,10 +32,16 @@ export function htmlResponse(
   headers.set("X-Frame-Options", "DENY");
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "same-origin");
-  headers.set(
-    "Content-Security-Policy",
-    "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-  );
+  const cspDirectives = [
+    "default-src 'none'",
+    "style-src 'unsafe-inline'",
+    "script-src 'self'",
+    "connect-src 'self'",
+    ...(options?.allowCrossOriginFormRedirect ? [] : ["form-action 'self'"]),
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+  ];
+  headers.set("Content-Security-Policy", cspDirectives.join("; "));
   return new Response(html, { status, headers });
 }
 

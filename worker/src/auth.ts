@@ -222,6 +222,7 @@ export async function handleAuthorizeGet(
       }),
       200,
       headers,
+      { allowCrossOriginFormRedirect: true },
     );
   }
 
@@ -297,6 +298,9 @@ export async function handleAuthorizeConsentGet(
       txnId,
       csrfToken: storedTxn.csrfToken,
     }),
+    200,
+    undefined,
+    { allowCrossOriginFormRedirect: true },
   );
 }
 

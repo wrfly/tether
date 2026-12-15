@@ -241,4 +241,150 @@ describe("OAuth 2.1 Discovery, DCR, PKCE, 8KB state, and upstream IdPs", () => {
     expect(setCookies).toContain("HttpOnly");
     expect(setCookies).toContain("SameSite=Lax");
   });
+
+  it("omits CSP form-action on OAuth consent pages so cross-origin Gemini redirect_uri 302s are never blocked while keeping txn binding strict", async () => {
+    const geminiRedirectUri =
+      "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test";
+    const regRes = await exports.default.fetch(`${TEST_ORIGIN}/oauth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Gemini Custom MCP",
+        redirect_uris: [geminiRedirectUri],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    expect(regRes.status).toBe(201);
+    const client = (await regRes.json()) as { client_id: string };
+
+    const codeVerifier = randomBase64Url(32);
+    const codeChallenge = await pkceS256Challenge(codeVerifier);
+    const authUrl = new URL(`${TEST_ORIGIN}/authorize`);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", client.client_id);
+    authUrl.searchParams.set("redirect_uri", geminiRedirectUri);
+    authUrl.searchParams.set("scope", "mcp:tools");
+    authUrl.searchParams.set("resource", `${TEST_ORIGIN}/mcp`);
+    authUrl.searchParams.set("code_challenge", codeChallenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("state", "gemini-cross-site-state-123");
+
+    // 1. Unauthenticated cross-site entry from Gemini -> sign-in page keeps form-action 'self'
+    const jar = new CookieJar();
+    const unauthAuthRes = await jar.fetch(`${authUrl.pathname}${authUrl.search}`, {
+      headers: { "Sec-Fetch-Site": "cross-site" },
+    });
+    expect(unauthAuthRes.status).toBe(200);
+    expect(unauthAuthRes.headers.get("Content-Security-Policy")).toContain("form-action 'self'");
+    const signInHtml = await unauthAuthRes.text();
+    const txnMatch = /\/auth\/github\?txn=([^"&]+)/.exec(signInHtml);
+    expect(txnMatch).not.toBeNull();
+    const txnFromSignIn = decodeURIComponent(txnMatch![1]);
+
+    // 2. Complete GitHub sign-in -> redirects to /authorize/consent?txn=...
+    const ghStart = await jar.fetch(`/auth/github?txn=${encodeURIComponent(txnFromSignIn)}`);
+    expect(ghStart.status).toBe(302);
+    const upstreamState = new URL(ghStart.headers.get("Location")!).searchParams.get("state")!;
+    const ghCb = await withMockedFetch(
+      (url) => {
+        if (url === "https://github.com/login/oauth/access_token") {
+          return Response.json({ access_token: "gho_gemini_test" });
+        }
+        if (url === "https://api.github.com/user") {
+          return Response.json({
+            id: 909090,
+            login: "gemini-tester",
+            name: "Gemini Tester",
+            email: "gemini-tester@example.com",
+            avatar_url: null,
+          });
+        }
+        return null;
+      },
+      () =>
+        jar.fetch(`/oauth/callback/github?code=gh-code&state=${encodeURIComponent(upstreamState)}`),
+    );
+    expect(ghCb.status).toBe(302);
+    const consentLoc = new URL(ghCb.headers.get("Location")!);
+    expect(consentLoc.pathname).toBe("/authorize/consent");
+
+    // 3. Consent page via /authorize/consent MUST omit form-action (while keeping strict script-src/frame-ancestors)
+    const consentAfterLogin = await jar.fetch(`${consentLoc.pathname}${consentLoc.search}`);
+    expect(consentAfterLogin.status).toBe(200);
+    const consentCsp1 = consentAfterLogin.headers.get("Content-Security-Policy") ?? "";
+    expect(consentCsp1).not.toContain("form-action");
+    expect(consentCsp1).toContain("script-src 'self'");
+    expect(consentCsp1).toContain("frame-ancestors 'none'");
+
+    // 4. Already-authenticated cross-site entry to GET /authorize directly renders consent page without form-action
+    const directConsentRes = await jar.fetch(`${authUrl.pathname}${authUrl.search}`, {
+      headers: { "Sec-Fetch-Site": "cross-site" },
+    });
+    expect(directConsentRes.status).toBe(200);
+    const consentCsp2 = directConsentRes.headers.get("Content-Security-Policy") ?? "";
+    expect(consentCsp2).not.toContain("form-action");
+    expect(consentCsp2).toContain("script-src 'self'");
+    expect(consentCsp2).toContain("frame-ancestors 'none'");
+    expect(directConsentRes.headers.get("Referrer-Policy")).toBe("same-origin");
+
+    const consentHtml = await directConsentRes.text();
+    const formTxn = /name="txn_id"\s+value="([^"]+)"/.exec(consentHtml)![1];
+    const formCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(consentHtml)![1];
+    expect(jar.get("tether_oauth_txn")).toBe(formTxn);
+
+    // 5. POST /authorize Approve -> 302 to oauth-redirect.googleusercontent.com + clears txn cookie
+    const approveRes = await jar.fetch("/authorize", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: TEST_ORIGIN,
+        "Sec-Fetch-Site": "same-origin",
+      },
+      body: new URLSearchParams({
+        txn_id: formTxn,
+        csrf_token: formCsrf,
+        decision: "approve",
+      }).toString(),
+    });
+    expect(approveRes.status).toBe(302);
+    const redirectBack = new URL(approveRes.headers.get("Location")!);
+    expect(redirectBack.origin).toBe("https://oauth-redirect.googleusercontent.com");
+    expect(redirectBack.searchParams.get("state")).toBe("gemini-cross-site-state-123");
+    const authCode = redirectBack.searchParams.get("code")!;
+    expect(authCode).toBeTruthy();
+
+    // 6. Replay of consumed POST /authorize is still rejected by txn binding check (400)
+    const replayRes = await jar.fetch("/authorize", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: TEST_ORIGIN,
+        "Sec-Fetch-Site": "same-origin",
+      },
+      body: new URLSearchParams({
+        txn_id: formTxn,
+        csrf_token: formCsrf,
+        decision: "approve",
+      }).toString(),
+    });
+    expect(replayRes.status).toBe(400);
+
+    // 7. Token exchange completes cleanly
+    const tokenRes = await exports.default.fetch(`${TEST_ORIGIN}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: authCode,
+        redirect_uri: geminiRedirectUri,
+        client_id: client.client_id,
+        code_verifier: codeVerifier,
+      }).toString(),
+    });
+    expect(tokenRes.status).toBe(200);
+    const tokens = (await tokenRes.json()) as { access_token?: string };
+    expect(tokens.access_token).toBeTruthy();
+  });
 });
