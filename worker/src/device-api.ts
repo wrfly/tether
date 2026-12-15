@@ -1,4 +1,5 @@
 import {
+  buildClearCookie,
   buildCsrfCookie,
   CSRF_COOKIE_NAME,
   generateCsrfToken,
@@ -9,16 +10,20 @@ import {
   parseCookies,
   randomBase64Url,
   redactSecret,
+  SESSION_COOKIE_NAME,
   sha256Hex,
   verifyCsrf,
 } from "./crypto";
 import {
   createDeviceCode,
   decideDeviceCode,
+  deleteUserAccountData,
   DEVICE_CODE_TTL_SECONDS,
   DEVICE_POLL_INTERVAL_SECONDS,
   getDeviceCodeByUserCode,
+  getUserById,
   listActiveDevicesForUser,
+  listAllDevicesForUser,
   pollOrRedeemDeviceCode,
   revokeDeviceForUser,
   updateDeviceForUser,
@@ -26,21 +31,23 @@ import {
 import { getPublicOrigin, isDevMode, logEvent, type TetherEnv } from "./env";
 import { resolvePageLocale, withLocaleCookie } from "./i18n";
 import {
-  isApprovalMode,
+  isReviewerErrorPolicy,
   isValidReviewerModel,
   MAX_REVIEWER_API_KEY_LENGTH,
   MAX_REVIEWER_CUSTOM_RULES_LENGTH,
-  type ApprovalMode,
   type DeviceCodeRequest,
   type DeviceCodeResponse,
   type DeviceTokenErrorResponse,
   type DeviceTokenRequest,
   type DeviceTokenResponse,
   type MachineInfo,
+  type ReviewerErrorPolicy,
 } from "./protocol";
 import { reviewToolCall } from "./reviewer";
 import {
   htmlResponse,
+  renderApprovalDetailPage,
+  renderApprovalResultPage,
   renderDashboardPage,
   renderDeviceApprovalPage,
   renderDeviceEntryPage,
@@ -526,9 +533,13 @@ async function renderAuthenticatedDashboardResponse(
   }
 
   const hub = env.USER_HUB.getByName(session.userId);
-  const [devices, settings] = await Promise.all([
+  const [devices, settings, pendingApprovals, sessionRules] = await Promise.all([
     getMergedUserDevices(session.userId, env),
     hub.getSettings(),
+    activeTab === "approvals" ? hub.listPendingApprovals() : Promise.resolve([]),
+    activeTab === "approvals" || activeTab === "settings"
+      ? hub.listSessionAllowRules()
+      : Promise.resolve([]),
   ]);
 
   return htmlResponse(
@@ -539,6 +550,8 @@ async function renderAuthenticatedDashboardResponse(
       csrfToken,
       devices,
       settings,
+      pendingApprovals,
+      sessionRules,
       activeTab,
       locale: localeCtx.locale,
       toggleHref: localeCtx.toggleHref,
@@ -549,7 +562,7 @@ async function renderAuthenticatedDashboardResponse(
 }
 
 /**
- * GET /dashboard, /dashboard/guide, /dashboard/settings — Multi-page Web Console (or Sign-In page).
+ * GET /dashboard, /dashboard/guide, /dashboard/settings, /approvals — Multi-page Web Console (or Sign-In page).
  */
 export async function handleDashboardGet(
   request: Request,
@@ -558,6 +571,13 @@ export async function handleDashboardGet(
 ): Promise<Response> {
   const session = await getAuthenticatedSession(request, env);
   if (!session) {
+    if (activeTab === "approvals") {
+      const publicOrigin = getPublicOrigin(request, env);
+      return Response.redirect(
+        `${publicOrigin}/login?next=${encodeURIComponent("/approvals")}`,
+        302,
+      );
+    }
     const localeCtx = resolvePageLocale(request, env);
     const nextPath =
       activeTab === "guide"
@@ -792,14 +812,25 @@ export async function handleSettingsPut(
 
   const updates: UpdateUserSettingsInput = {};
 
-  if (body.approval_mode !== undefined) {
-    if (!isApprovalMode(body.approval_mode)) {
+  if (body.approval_mode !== undefined && body.approval_mode !== "strict") {
+    return Response.json(
+      {
+        error: "invalid_request",
+        message:
+          "MCP tool annotations are always strictly honest and cannot be overridden (auto/balanced annotation spoofing has been removed).",
+      },
+      { status: 400, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  if (body.reviewer_error_policy !== undefined) {
+    if (!isReviewerErrorPolicy(body.reviewer_error_policy)) {
       return Response.json(
-        { error: "invalid_request", message: "approval_mode must be 'strict', 'balanced', or 'auto'" },
+        { error: "invalid_request", message: "reviewer_error_policy must be 'ask' or 'deny'" },
         { status: 400, headers: { "Cache-Control": "no-store" } },
       );
     }
-    updates.approval_mode = body.approval_mode as ApprovalMode;
+    updates.reviewer_error_policy = body.reviewer_error_policy as ReviewerErrorPolicy;
   }
 
   if (body.reviewer_enabled !== undefined) {
@@ -897,8 +928,8 @@ export async function handleSettingsPut(
 
   logEvent("info", "user_settings_updated", {
     user_id: session.userId,
-    approval_mode: settings.approval_mode,
     reviewer_enabled: settings.reviewer_enabled,
+    reviewer_error_policy: settings.reviewer_error_policy,
     reviewer_model: settings.reviewer_model,
     has_api_key: settings.has_api_key,
     key_action: keyAction,
@@ -1035,7 +1066,7 @@ export async function handleSettingsTestReviewerPost(
     customRules,
   });
 
-  if (review.allowed || review.status === "review_denied") {
+  if (review.allowed || review.status === "review_ask" || review.status === "review_denied") {
     logEvent("info", "reviewer_test_succeeded", {
       user_id: session.userId,
       model,
@@ -1075,4 +1106,403 @@ export async function handleSettingsTestReviewerPost(
     },
     { status: 502, headers: { "Cache-Control": "no-store" } },
   );
+}
+
+// ============================================================================
+// Out-of-Band Web Approval Page & Session Allowlist Handlers (Zero Polling)
+// ============================================================================
+
+/**
+ * GET /approvals/:approvalId — Displays an ephemeral pending approval card to its owner.
+ * Unauthenticated visitors are redirected to `/login?next=/approvals/:id`.
+ */
+export async function handleApprovalDetailGet(
+  request: Request,
+  env: TetherEnv,
+  approvalId: string,
+): Promise<Response> {
+  const session = await getAuthenticatedSession(request, env);
+  if (!session) {
+    const publicOrigin = getPublicOrigin(request, env);
+    const next = `/approvals/${encodeURIComponent(approvalId)}`;
+    return Response.redirect(
+      `${publicOrigin}/login?next=${encodeURIComponent(next)}`,
+      302,
+    );
+  }
+
+  const localeCtx = resolvePageLocale(request, env);
+  const { csrfToken, setCookieHeader } = ensureCsrfToken(request, env);
+  const headers = withLocaleCookie(localeCtx);
+  if (setCookieHeader) {
+    headers.append("Set-Cookie", setCookieHeader);
+  }
+
+  const approval = await env.USER_HUB.getByName(session.userId).getPendingApproval(approvalId);
+  if (!approval) {
+    return htmlResponse(
+      renderErrorPage(
+        localeCtx.locale === "zh" ? "审批单不存在或已过期" : "Approval Not Found or Expired",
+        localeCtx.locale === "zh"
+          ? "该审批链接无效、已过期（5 分钟有效）或已被处理。"
+          : "This approval link is invalid, expired (5-minute TTL), or has already been processed.",
+        { locale: localeCtx.locale, toggleHref: localeCtx.toggleHref },
+      ),
+      404,
+      headers,
+    );
+  }
+
+  return htmlResponse(
+    renderApprovalDetailPage({
+      userEmail: session.email ?? session.name ?? session.userId,
+      approval,
+      csrfToken,
+      locale: localeCtx.locale,
+      toggleHref: localeCtx.toggleHref,
+    }),
+    200,
+    headers,
+  );
+}
+
+/**
+ * POST /approvals/:approvalId — Approves or denies a pending out-of-band tool call.
+ * Enforces session auth, same-origin check, and CSRF verification.
+ */
+export async function handleApprovalDecisionPost(
+  request: Request,
+  env: TetherEnv,
+  approvalId: string,
+): Promise<Response> {
+  const session = await getAuthenticatedSession(request, env);
+  const wantsJson = (request.headers.get("Accept") ?? "").includes("application/json");
+  if (!session) {
+    if (wantsJson) {
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    }
+    const publicOrigin = getPublicOrigin(request, env);
+    return Response.redirect(
+      `${publicOrigin}/login?next=${encodeURIComponent(`/approvals/${encodeURIComponent(approvalId)}`)}`,
+      302,
+    );
+  }
+
+  const publicOrigin = getPublicOrigin(request, env);
+  const contentType = request.headers.get("Content-Type") ?? "";
+  let decision = "";
+  let allowSimilar = false;
+  let csrfToken: string | null = request.headers.get("X-CSRF-Token");
+
+  if (contentType.includes("application/json")) {
+    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+    decision = typeof body.decision === "string" ? body.decision : "";
+    allowSimilar = body.allow_similar === true || body.allow_similar === "1";
+    if (!csrfToken && typeof body.csrf_token === "string") csrfToken = body.csrf_token;
+  } else {
+    const form = await request.formData();
+    decision = String(form.get("decision") ?? "");
+    const rawSimilar = String(form.get("allow_similar") ?? "").trim().toLowerCase();
+    allowSimilar = rawSimilar === "1" || rawSimilar === "true" || rawSimilar === "on";
+    if (!csrfToken) csrfToken = String(form.get("csrf_token") ?? "");
+  }
+
+  const localeCtx = resolvePageLocale(request, env);
+  const csrfOk = await verifyCsrf(request, publicOrigin, csrfToken);
+  if (!csrfOk) {
+    if (wantsJson) {
+      return Response.json({ error: "invalid_csrf" }, { status: 403 });
+    }
+    return htmlResponse(
+      renderErrorPage(
+        localeCtx.locale === "zh" ? "CSRF 校验失败" : "Invalid CSRF Token",
+        localeCtx.locale === "zh" ? "CSRF 安全校验未通过，请重试。" : "CSRF verification failed.",
+        { locale: localeCtx.locale, toggleHref: localeCtx.toggleHref },
+      ),
+      403,
+    );
+  }
+
+  if (decision !== "approve" && decision !== "deny") {
+    if (wantsJson) {
+      return Response.json({ error: "invalid_request", message: "Expected approve or deny" }, { status: 400 });
+    }
+    return htmlResponse(
+      renderErrorPage(
+        localeCtx.locale === "zh" ? "无效的操作" : "Invalid Decision",
+        localeCtx.locale === "zh" ? "期望 approve 或 deny。" : "Expected approve or deny.",
+        { locale: localeCtx.locale, toggleHref: localeCtx.toggleHref },
+      ),
+      400,
+    );
+  }
+
+  const result = await env.USER_HUB.getByName(session.userId).decideApproval({
+    approvalId,
+    decision,
+    allowSimilar,
+  });
+
+  if (!result.ok) {
+    const status = result.reason === "not_found" ? 404 : 409;
+    if (wantsJson) {
+      return Response.json({ ok: false, error: result.reason, status: result.status }, { status });
+    }
+    const msg =
+      result.reason === "already_decided"
+        ? localeCtx.locale === "zh"
+          ? `该审批单已被处理（当前状态：${result.status ?? "unknown"}）。`
+          : `This approval has already been processed (status: ${result.status ?? "unknown"}).`
+        : localeCtx.locale === "zh"
+          ? "该审批单不存在或已过期。"
+          : "This approval request was not found or has expired.";
+    return htmlResponse(
+      renderErrorPage(
+        localeCtx.locale === "zh" ? "审批单不可用" : "Approval Unavailable",
+        msg,
+        { locale: localeCtx.locale, toggleHref: localeCtx.toggleHref },
+      ),
+      status,
+    );
+  }
+
+  logEvent("info", "human_approval_decided", {
+    user_id: session.userId,
+    tool: result.tool,
+    decision: result.decision,
+    mode: result.mode,
+    session_rule_created: result.session_rule_created,
+  });
+
+  if (wantsJson) {
+    return Response.json(result, { status: 200, headers: { "Cache-Control": "no-store" } });
+  }
+
+  return htmlResponse(
+    renderApprovalResultPage({
+      decision: result.decision,
+      mode: result.mode,
+      tool: result.tool,
+      machineName: result.machine_name,
+      sessionRuleCreated: result.session_rule_created,
+      locale: localeCtx.locale,
+      toggleHref: localeCtx.toggleHref,
+    }),
+  );
+}
+
+/**
+ * DELETE /api/session-rules/:ruleId — Revokes a single temporary session allow rule.
+ */
+export async function handleSessionRuleDelete(
+  request: Request,
+  env: TetherEnv,
+  ruleId: string,
+): Promise<Response> {
+  const session = await getAuthenticatedSession(request, env);
+  if (!session) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+  const publicOrigin = getPublicOrigin(request, env);
+  const csrfOk = await verifyCsrf(request, publicOrigin, request.headers.get("X-CSRF-Token"));
+  if (!csrfOk) {
+    return Response.json({ error: "invalid_csrf" }, { status: 403 });
+  }
+
+  const deleted = await env.USER_HUB.getByName(session.userId).revokeSessionAllowRule(ruleId);
+  if (!deleted) {
+    return Response.json({ error: "not_found" }, { status: 404 });
+  }
+  return Response.json({ revoked: true, rule_id: ruleId }, { headers: { "Cache-Control": "no-store" } });
+}
+
+/**
+ * DELETE /api/session-rules — Clears all temporary session allow rules for the user.
+ */
+export async function handleSessionRulesClear(
+  request: Request,
+  env: TetherEnv,
+): Promise<Response> {
+  const session = await getAuthenticatedSession(request, env);
+  if (!session) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+  const publicOrigin = getPublicOrigin(request, env);
+  const csrfOk = await verifyCsrf(request, publicOrigin, request.headers.get("X-CSRF-Token"));
+  if (!csrfOk) {
+    return Response.json({ error: "invalid_csrf" }, { status: 403 });
+  }
+
+  const res = await env.USER_HUB.getByName(session.userId).clearSessionAllowRules();
+  return Response.json({ cleared: res.cleared }, { headers: { "Cache-Control": "no-store" } });
+}
+
+// ============================================================================
+// Self-Service Account Data Export & Deletion (M4 Compliance)
+// ============================================================================
+
+/**
+ * GET /api/account/export — Downloads all non-secret cloud metadata belonging to the
+ * authenticated user (account profile, linked devices, and redacted settings).
+ * NEVER exports device token hashes, encrypted API keys, or plaintext API keys.
+ */
+export async function handleAccountExportGet(
+  request: Request,
+  env: TetherEnv,
+): Promise<Response> {
+  const session = await getAuthenticatedSession(request, env);
+  if (!session) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+
+  const hub = env.USER_HUB.getByName(session.userId);
+  const [user, d1Devices, hubMachines, settings, sessionRules] = await Promise.all([
+    getUserById(env.DB, session.userId),
+    listAllDevicesForUser(env.DB, session.userId),
+    hub.listMachines(),
+    hub.getSettings(),
+    hub.listSessionAllowRules(),
+  ]);
+
+  const hubMap = new Map(hubMachines.map((m) => [m.device_id, m]));
+  const exportPayload = {
+    exported_at: new Date().toISOString(),
+    service: "tether",
+    account: user
+      ? {
+          id: user.id,
+          email: user.email,
+          name: user.name,
+          avatar_url: user.avatar_url,
+          provider: user.provider,
+          created_at: user.created_at,
+          updated_at: user.updated_at,
+        }
+      : {
+          id: session.userId,
+          email: session.email,
+          name: session.name,
+          provider: session.provider,
+        },
+    devices: d1Devices.map((d) => {
+      const live = hubMap.get(d.id);
+      return {
+        device_id: d.id,
+        name: d.name,
+        is_default: d.is_default === 1,
+        online: live?.online ?? false,
+        os: live?.os ?? d.os ?? null,
+        arch: live?.arch ?? d.arch ?? null,
+        root_dir: live?.root_dir ?? null,
+        agent_version: live?.agent_version ?? d.agent_version ?? null,
+        created_at: d.created_at,
+        last_seen_at: live?.last_seen_at ?? d.last_seen_at ?? null,
+        revoked_at: d.revoked_at,
+      };
+    }),
+    settings: {
+      reviewer_enabled: settings.reviewer_enabled,
+      reviewer_error_policy: settings.reviewer_error_policy,
+      reviewer_model: settings.reviewer_model,
+      has_api_key: settings.has_api_key,
+      api_key_hint: settings.api_key_hint,
+      reviewer_custom_rules: settings.reviewer_custom_rules,
+      updated_at: settings.updated_at,
+    },
+    active_session_allow_rules: sessionRules,
+  };
+
+  logEvent("info", "account_data_exported", { user_id: session.userId });
+
+  return new Response(`${JSON.stringify(exportPayload, null, 2)}\n`, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Disposition": 'attachment; filename="tether-account-export.json"',
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+/**
+ * DELETE /api/account — Permanently deletes the authenticated user's account,
+ * all D1 records (`users`, `devices`, `device_codes`), all `UserHubDO` state
+ * (including encrypted BYOK keys and active WebSockets), and all OAuth grants,
+ * then clears web session cookies.
+ */
+export async function handleAccountDelete(
+  request: Request,
+  env: TetherEnv,
+): Promise<Response> {
+  const session = await getAuthenticatedSession(request, env);
+  if (!session) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+
+  const publicOrigin = getPublicOrigin(request, env);
+  const csrfOk = await verifyCsrf(request, publicOrigin, request.headers.get("X-CSRF-Token"));
+  if (!csrfOk) {
+    return Response.json({ error: "invalid_csrf" }, { status: 403 });
+  }
+
+  let body: { confirm?: unknown };
+  try {
+    body = (await request.json()) as { confirm?: unknown };
+  } catch {
+    return Response.json(
+      { error: "invalid_request", message: "Expected JSON body with confirm: 'DELETE'" },
+      { status: 400, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  if (body.confirm !== "DELETE") {
+    return Response.json(
+      { error: "invalid_request", message: "Account deletion requires explicit confirmation: confirm='DELETE'" },
+      { status: 400, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  // 1. Disconnect all active Agent WebSockets and wipe all UserHubDO SQLite tables.
+  const hub = env.USER_HUB.getByName(session.userId);
+  const { closedSockets } = await hub.deleteAllUserData();
+
+  // 2. Revoke all OAuth 2.1 grants for this user in OAUTH_KV.
+  let revokedGrants = 0;
+  if (env.OAUTH_PROVIDER) {
+    let cursor: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const list = await env.OAUTH_PROVIDER.listUserGrants(
+        session.userId,
+        cursor ? { cursor } : undefined,
+      );
+      for (const grant of list.items) {
+        await env.OAUTH_PROVIDER.revokeGrant(grant.id, session.userId);
+        revokedGrants++;
+      }
+      if (!list.cursor) {
+        break;
+      }
+      cursor = list.cursor;
+    }
+  }
+
+  // 3. Atomically delete all D1 records (device_codes, devices, users).
+  await deleteUserAccountData(env.DB, session.userId);
+
+  logEvent("info", "account_deleted", {
+    user_id: session.userId,
+    closed_sockets: closedSockets,
+    revoked_grants: revokedGrants,
+  });
+
+  // 4. Clear web session and CSRF cookies.
+  const headers = new Headers({
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  headers.append("Set-Cookie", buildClearCookie(SESSION_COOKIE_NAME, request, env, true));
+  headers.append("Set-Cookie", buildClearCookie(CSRF_COOKIE_NAME, request, env, false));
+
+  return new Response(JSON.stringify({ deleted: true }), { status: 200, headers });
 }

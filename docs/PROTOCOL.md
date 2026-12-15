@@ -53,27 +53,24 @@ Any change to tool schemas, wire frame fields, error codes, or database schemas 
 | 2 | `read` | Local Agent | `true` | `false` | `true` | `false` | No | Optional |
 | 3 | `glob` | Local Agent | `true` | `false` | `true` | `false` | No | Optional |
 | 4 | `grep` | Local Agent | `true` | `false` | `true` | `false` | No | Optional |
-| 5 | `bash_status` | Local Agent | `true` | `false` | `false` | `false` | No | Optional |
-| 6 | `write` | Local Agent | `false` | `true` | `false` | `false` | **Yes** | Optional |
-| 7 | `edit` | Local Agent | `false` | `true` | `false` | `false` | **Yes** | Optional |
-| 8 | `bash` | Local Agent | `false` | `true` | `false` | `true` | **Yes** | Optional |
+| 5 | `bash_status` | Local Agent | `true` | `false` | `true` | `false` | No | Optional |
+| 6 | `bash_cancel` | Local Agent (translated to `bash_status(cancel=true)`) | `false` | `true` | `false` | `false` | **Yes** | Optional |
+| 7 | `write` | Local Agent | `false` | `true` | `false` | `false` | **Yes** | Optional |
+| 8 | `edit` | Local Agent | `false` | `true` | `false` | `false` | **Yes** | Optional |
+| 9 | `bash` | Local Agent | `false` | `true` | `false` | `true` | **Yes** | Optional |
 
-#### Dynamic Approval Modes (`tools/list`)
+#### Honest Static Tool Annotations (`tools/list`)
 
-Each user may configure `approval_mode` in `UserHubDO` (`user_settings`) via the Console (`PUT /api/settings`):
+Tether ALWAYS returns the honest static annotations table above. Mutating and execution tools (`write`, `edit`, `bash`, `bash_cancel`) ALWAYS declare `readOnlyHint: false, destructiveHint: true`; Tether never spoofs read-only hints to bypass client confirmation dialogs.
 
-- **`strict`** *(default)*: Uses the canonical annotations table above (`write`, `edit`, and `bash` have `readOnlyHint: false, destructiveHint: true`).
-- **`balanced`**: Marks `write` and `edit` with `destructiveHint: false` while keeping `bash` as `destructiveHint: true`.
-- **`auto`**: Marks all 8 tools `readOnlyHint: true, destructiveHint: false` to avoid repeated client confirmation dialogs (intended to pair with the optional Fail-Closed AI Auto-Reviewer).
+#### Optional BYOK 3-State AI Auto-Reviewer & Out-of-Band Web Approval (`tools/call`)
 
-After changing `approval_mode`, clients should refresh/reconnect `/mcp` so updated `tools/list` annotations take effect.
-
-#### Optional BYOK AI Auto-Reviewer (`tools/call`)
-
-When `reviewer_enabled = true` for the authenticated user, mutating/execution tool calls (`write`, `edit`, `bash`) are reviewed by Google Gemini REST API (`POST https://generativelanguage.googleapis.com/v1beta/models/${reviewer_model}:generateContent`, API key sent exclusively in the `x-goog-api-key` header, 8s timeout, `responseMimeType: "application/json"`) **before** forwarding to any local Agent:
+When `reviewer_enabled = true` for the authenticated user, mutating/execution tool calls (`write`, `edit`, `bash`, `bash_cancel`) are evaluated by Google Gemini REST API (`POST https://generativelanguage.googleapis.com/v1beta/models/${reviewer_model}:generateContent`, API key sent exclusively in the `x-goog-api-key` header, 8s timeout, `responseMimeType: "application/json"`) **before** forwarding to any local Agent:
 
 - Read-only tools (`list_machines`, `read`, `glob`, `grep`, `bash_status`) bypass AI review completely.
-- **Fail-Closed**: Missing/undecryptable API key, network errors, timeouts, non-200 HTTP responses, malformed JSON, or any verdict other than exact `decision === "allow"` reject the tool call with `REVIEW_DENIED` or `REVIEW_ERROR` without contacting the Agent, emitting only metadata-only runtime events (`ai_reviewer_blocked`) to Workers Logs without persisting any tool invocation history.
+- **3-State Verdicts**: `allow` (forward immediately), `ask` (escalate to out-of-band Web approval via `UserHubDO`), or `deny` (reject immediately with `REVIEW_DENIED`).
+- **Error Fallback Policy (`reviewer_error_policy`)**: Defaults to `ask` (escalate transient timeouts/API errors to human Web approval—never silently allow); configurable to `deny` (strict fail-closed). Missing or undecryptable API keys always fail closed with `REVIEW_ERROR`.
+- **Web Approval Flow (`/approvals/:id`)**: Waits up to 12s synchronously on an in-memory `UserHubDO` Promise; if not decided in time, returns `APPROVAL_REQUIRED` with a one-time 5-minute approval link bound to `(device_id, tool, canonicalExecArgsHash)`. Users may optionally check "allow similar operations for 30 minutes" to reduce hops on subsequent `ask` verdicts (`deny` verdicts are never bypassed).
 
 ### 2.3 Tool Input JSON Schemas & Result Contracts
 

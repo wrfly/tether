@@ -21,6 +21,7 @@ export default defineConfig(async () => {
             GOOGLE_CLIENT_SECRET: "test-google-client-secret",
             GITHUB_CLIENT_ID: "test-github-client-id",
             GITHUB_CLIENT_SECRET: "test-github-client-secret",
+            APPROVAL_SYNC_WAIT_MS: "250",
           },
         },
       }),

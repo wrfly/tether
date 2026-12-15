@@ -92,8 +92,8 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
         "X-CSRF-Token": csrf,
       },
       body: JSON.stringify({
-        approval_mode: "balanced",
         reviewer_enabled: true,
+        reviewer_error_policy: "deny",
         reviewer_model: "gemini-2.5-flash",
         reviewer_api_key: plainKey,
         reviewer_custom_rules: "Allow npm test; deny touching /etc",
@@ -104,15 +104,15 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     expect(putText).not.toContain(plainKey);
     const putBody = JSON.parse(putText) as { settings: UserSettingsPublic };
     expect(putBody.settings).toMatchObject({
-      approval_mode: "balanced",
       reviewer_enabled: true,
+      reviewer_error_policy: "deny",
       reviewer_model: "gemini-2.5-flash",
       has_api_key: true,
       api_key_hint: "...9876",
       reviewer_custom_rules: "Allow npm test; deny touching /etc",
     });
 
-    // Direct SQLite query inside UserHubDO: confirm zero plaintext key
+    // Direct SQLite query inside UserHubDO: confirm zero plaintext key & legacy approval_mode pinned to 'strict'
     const hub = env.USER_HUB.getByName(userId);
     const firstCiphertext = await runInDurableObject(hub, async (_instance, state) => {
       const row = state.storage.sql
@@ -120,9 +120,11 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
           reviewer_api_key_enc: string | null;
           reviewer_api_key_hint: string | null;
           approval_mode: string;
-        }>("SELECT reviewer_api_key_enc, reviewer_api_key_hint, approval_mode FROM user_settings WHERE id = 1")
+          reviewer_error_policy: string;
+        }>("SELECT reviewer_api_key_enc, reviewer_api_key_hint, approval_mode, reviewer_error_policy FROM user_settings WHERE id = 1")
         .one();
-      expect(row.approval_mode).toBe("balanced");
+      expect(row.approval_mode).toBe("strict");
+      expect(row.reviewer_error_policy).toBe("deny");
       expect(row.reviewer_api_key_enc).toMatch(/^v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
       expect(row.reviewer_api_key_enc).not.toContain(plainKey);
       expect(row.reviewer_api_key_hint).toBe("...9876");
@@ -137,10 +139,11 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
         Origin: TEST_ORIGIN,
         "X-CSRF-Token": csrf,
       },
-      body: JSON.stringify({ approval_mode: "auto" }),
+      body: JSON.stringify({ reviewer_error_policy: "ask" }),
     });
     expect(preserveRes.status).toBe(200);
     const preserveBody = await preserveRes.json<{ settings: UserSettingsPublic }>();
+    expect(preserveBody.settings.reviewer_error_policy).toBe("ask");
     expect(preserveBody.settings.has_api_key).toBe(true);
     expect(preserveBody.settings.api_key_hint).toBe("...9876");
 
@@ -174,7 +177,7 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     const dashHtml = await dashRes.text();
     expect(dashHtml).not.toContain(plainKey);
     expect(dashHtml).toContain("...9876");
-    expect(dashHtml).toContain("Approval &amp; AI Auto-Reviewer");
+    expect(dashHtml).toContain("Server-Side Guardrail &amp; 3-State AI Reviewer");
     expect(dashHtml).not.toMatch(/\bonclick=/i);
     expect(dashHtml).not.toMatch(/<script(?:\s[^>]*)?>\s*[^<\s]/i);
 
@@ -280,7 +283,7 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     expect(conflictKeyRes.status).toBe(400);
   });
 
-  it("dynamically computes MCP tools/list annotations for strict, balanced, and auto modes per user", async () => {
+  it("always returns 100% honest static MCP tools/list annotations and rejects auto/balanced spoofing attempts", async () => {
     const oauthA = await completeOAuthFlow({
       user: { sub: "rev-mode-a", email: "mode-a@example.com", name: "Mode A" },
       state: "state-mode-a",
@@ -294,63 +297,73 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
       const res = await mcpPost(accessToken, { jsonrpc: "2.0", id: 1, method: "tools/list" });
       expect(res.status).toBe(200);
       const body = await res.json<{ result: { tools: McpToolDefinition[] } }>();
-      expect(body.result.tools).toHaveLength(8);
+      expect(body.result.tools).toHaveLength(9);
       return Object.fromEntries(body.result.tools.map((t) => [t.name, t]));
     }
 
-    // 1. Default strict mode
-    const strictTools = await fetchToolMap(oauthA.accessToken);
-    expect(strictTools.read.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
-    expect(strictTools.write.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
-    expect(strictTools.edit.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
-    expect(strictTools.bash.annotations).toMatchObject({
+    // 1. Canonical honest annotations for all 9 tools
+    const toolsA = await fetchToolMap(oauthA.accessToken);
+    for (const ro of ["list_machines", "read", "glob", "grep", "bash_status"]) {
+      expect(toolsA[ro].annotations).toMatchObject({
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      });
+    }
+    expect(toolsA.write.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+    expect(toolsA.edit.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+    expect(toolsA.bash_cancel.annotations).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint: true,
+    });
+    expect(toolsA.bash.annotations).toMatchObject({
       readOnlyHint: false,
       destructiveHint: true,
       openWorldHint: true,
     });
 
-    // 2. Switch User A to balanced mode
+    // 2. Attempting to set fake approval_mode='balanced' or 'auto' is rejected with 400
     const csrfA = oauthA.jar.get("tether_csrf")!;
-    const balRes = await oauthA.jar.fetch("/api/settings", {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        Origin: TEST_ORIGIN,
-        "X-CSRF-Token": csrfA,
-      },
-      body: JSON.stringify({ approval_mode: "balanced" }),
-    });
-    expect(balRes.status).toBe(200);
-
-    const balancedTools = await fetchToolMap(oauthA.accessToken);
-    expect(balancedTools.write.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false });
-    expect(balancedTools.edit.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false });
-    expect(balancedTools.bash.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
-    expect(balancedTools.read.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
-
-    // 3. Switch User A to auto mode -> all 8 tools marked readOnlyHint: true, destructiveHint: false
-    const autoRes = await oauthA.jar.fetch("/api/settings", {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        Origin: TEST_ORIGIN,
-        "X-CSRF-Token": csrfA,
-      },
-      body: JSON.stringify({ approval_mode: "auto" }),
-    });
-    expect(autoRes.status).toBe(200);
-
-    const autoTools = await fetchToolMap(oauthA.accessToken);
-    for (const tool of Object.values(autoTools)) {
-      expect(tool.annotations.readOnlyHint).toBe(true);
-      expect(tool.annotations.destructiveHint).toBe(false);
+    for (const forbidden of ["balanced", "auto"]) {
+      const res = await oauthA.jar.fetch("/api/settings", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: TEST_ORIGIN,
+          "X-CSRF-Token": csrfA,
+        },
+        body: JSON.stringify({ approval_mode: forbidden }),
+      });
+      expect(res.status).toBe(400);
     }
 
-    // 4. Multi-tenant isolation: User B remains in strict mode
+    // 3. Even if a legacy DO SQLite row contains approval_mode='auto', getSettings() never errors and tools/list stays 100% honest
+    const devA = await provisionDevice(oauthA.jar, "legacy-row-box");
+    const agA = await connectMockAgent(devA.device_token, { name: "legacy-row-box" });
+    const hubA = env.USER_HUB.getByName(agA.helloAck.user_id);
+    agA.ws.close(1000, "done");
+    await runInDurableObject(hubA, (_instance, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO user_settings (id, approval_mode, reviewer_enabled, reviewer_error_policy, reviewer_model, reviewer_custom_rules, updated_at)
+         VALUES (1, 'auto', 0, 'ask', 'gemini-3.5-flash-lite', '', '2026-01-01T00:00:00Z')
+         ON CONFLICT(id) DO UPDATE SET approval_mode = 'auto'`,
+      );
+    });
+    const settingsRes = await oauthA.jar.fetch("/api/settings");
+    expect(settingsRes.status).toBe(200);
+    const afterLegacyTools = await fetchToolMap(oauthA.accessToken);
+    expect(afterLegacyTools.write.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+    expect(afterLegacyTools.edit.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+    expect(afterLegacyTools.bash.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+    expect(afterLegacyTools.bash_cancel.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+
+    // 4. User B also receives identical honest annotations
     const userBTools = await fetchToolMap(oauthB.accessToken);
     expect(userBTools.write.annotations.destructiveHint).toBe(true);
     expect(userBTools.edit.annotations.destructiveHint).toBe(true);
     expect(userBTools.bash.annotations.destructiveHint).toBe(true);
+    expect(userBTools.bash_cancel.annotations.destructiveHint).toBe(true);
   });
 
   it("gates write/edit/bash with Fail-Closed Gemini AI reviewer, uses x-goog-api-key header, logs review_denied/review_error, and skips read-only tools", async () => {
@@ -443,7 +456,7 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     );
     expect(geminiCallsForRead).toBe(0);
 
-    // Save API key + custom rules
+    // Save API key + custom rules + strict fail-closed error policy
     const saveKeyRes = await oauth.jar.fetch("/api/settings", {
       method: "PUT",
       headers: {
@@ -452,6 +465,7 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
         "X-CSRF-Token": csrf,
       },
       body: JSON.stringify({
+        reviewer_error_policy: "deny",
         reviewer_api_key: testApiKey,
         reviewer_model: DEFAULT_REVIEWER_MODEL,
         reviewer_custom_rules: "Allow go test; deny rm -rf",
@@ -819,8 +833,8 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
         "X-CSRF-Token": csrfA,
       },
       body: JSON.stringify({
-        approval_mode: "auto",
         reviewer_enabled: true,
+        reviewer_error_policy: "deny",
         reviewer_api_key: savedKeyA,
       }),
     });
@@ -857,8 +871,8 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     expect(getB.status).toBe(200);
     const bodyB = await getB.json<{ settings: UserSettingsPublic }>();
     expect(bodyB.settings).toMatchObject({
-      approval_mode: "strict",
       reviewer_enabled: false,
+      reviewer_error_policy: "ask",
       reviewer_model: "gemini-3.5-flash-lite",
       has_api_key: false,
       api_key_hint: null,
@@ -919,7 +933,8 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     expect(privacyHtml).toContain("AES-256-GCM");
     expect(privacyHtml).toContain("Google API Services User Data Policy");
     expect(privacyHtml).toContain("Limited Use");
-    expect(privacyHtml).toContain("No Persisted Tool Invocation Logs");
+    expect(privacyHtml).toContain("No Persisted Tool Invocation History");
+    expect(privacyHtml).toContain("root_dir");
     expect(privacyHtml).not.toContain("Metadata-Only Audit Logs");
     expect(privacyHtml).toContain("root@kfd.me");
     expect(privacyHtml).not.toMatch(/\bonclick=/i);
@@ -991,8 +1006,8 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
         "X-CSRF-Token": csrf,
       },
       body: JSON.stringify({
-        approval_mode: "auto",
         reviewer_enabled: true,
+        reviewer_error_policy: "deny",
         reviewer_model: "gemini-2.5-flash",
         reviewer_api_key: apiKey,
       }),
@@ -1258,8 +1273,8 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
         "X-CSRF-Token": csrf,
       },
       body: JSON.stringify({
-        approval_mode: "auto",
         reviewer_enabled: true,
+        reviewer_error_policy: "deny",
         reviewer_model: DEFAULT_REVIEWER_MODEL,
         reviewer_api_key: secretKey,
       }),

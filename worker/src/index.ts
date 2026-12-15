@@ -11,6 +11,10 @@ import {
   handleUpstreamLoginStart,
 } from "./auth";
 import {
+  handleAccountDelete,
+  handleAccountExportGet,
+  handleApprovalDecisionPost,
+  handleApprovalDetailGet,
   handleDashboardGet,
   handleDeviceCodePost,
   handleDeviceDecisionPost,
@@ -21,6 +25,8 @@ import {
   handleDeviceTokenPost,
   handleHomeGet,
   handlePrivacyGet,
+  handleSessionRuleDelete,
+  handleSessionRulesClear,
   handleSettingsGet,
   handleSettingsPut,
   handleSettingsTestReviewerPost,
@@ -206,7 +212,7 @@ const controlPlaneHandler: ExportedHandler<TetherEnv> & {
         return handleTermsGet(request, env);
       }
 
-      // Web Device Management Console (multi-page) & authenticated APIs
+      // Web Device Management Console (multi-page), Out-of-Band Approvals & authenticated APIs
       if ((pathname === "/dashboard" || pathname === "/dashboard/") && method === "GET") {
         return handleDashboardGet(request, env, "devices");
       }
@@ -220,6 +226,69 @@ const controlPlaneHandler: ExportedHandler<TetherEnv> & {
         method === "GET"
       ) {
         return handleDashboardGet(request, env, "settings");
+      }
+
+      if ((pathname === "/approvals" || pathname === "/approvals/") && method === "GET") {
+        return handleDashboardGet(request, env, "approvals");
+      }
+
+      if (pathname.startsWith("/approvals/")) {
+        let approvalId = "";
+        try {
+          approvalId = decodeURIComponent(pathname.slice("/approvals/".length)).trim();
+        } catch {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
+        if (!approvalId || approvalId.includes("/")) {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
+        if (method === "GET") return handleApprovalDetailGet(request, env, approvalId);
+        if (method === "POST") return handleApprovalDecisionPost(request, env, approvalId);
+        return new Response("Method Not Allowed", {
+          status: 405,
+          headers: { Allow: "GET, POST" },
+        });
+      }
+
+      if (pathname === "/api/session-rules") {
+        if (method === "DELETE") return handleSessionRulesClear(request, env);
+        return new Response("Method Not Allowed", {
+          status: 405,
+          headers: { Allow: "DELETE" },
+        });
+      }
+
+      if (pathname.startsWith("/api/session-rules/")) {
+        let ruleId = "";
+        try {
+          ruleId = decodeURIComponent(pathname.slice("/api/session-rules/".length)).trim();
+        } catch {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
+        if (!ruleId || ruleId.includes("/")) {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
+        if (method === "DELETE") return handleSessionRuleDelete(request, env, ruleId);
+        return new Response("Method Not Allowed", {
+          status: 405,
+          headers: { Allow: "DELETE" },
+        });
+      }
+
+      if (pathname === "/api/account/export") {
+        if (method === "GET") return handleAccountExportGet(request, env);
+        return new Response("Method Not Allowed", {
+          status: 405,
+          headers: { Allow: "GET" },
+        });
+      }
+
+      if (pathname === "/api/account") {
+        if (method === "DELETE") return handleAccountDelete(request, env);
+        return new Response("Method Not Allowed", {
+          status: 405,
+          headers: { Allow: "DELETE" },
+        });
       }
 
       if (pathname === "/api/settings") {

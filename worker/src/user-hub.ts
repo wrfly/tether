@@ -3,28 +3,36 @@ import { decryptSecret, encryptSecret, maskApiKey, resolveSessionSecret } from "
 import { touchDeviceMetadata } from "./db";
 import { logEvent, type TetherEnv } from "./env";
 import {
-  DEFAULT_APPROVAL_MODE,
+  APPROVAL_SYNC_WAIT_MS,
+  APPROVAL_TTL_MS,
+  DEFAULT_REVIEWER_ERROR_POLICY,
   DEFAULT_REVIEWER_MODEL,
   DEFAULT_TOOL_TIMEOUT_MS,
   ERROR_CODES,
   HEARTBEAT_INTERVAL_SEC,
   HEARTBEAT_PING_TEXT,
   HEARTBEAT_PONG_TEXT,
-  isApprovalMode,
+  isReviewerErrorPolicy,
   isValidReviewerModel,
   MAX_REVIEWER_CUSTOM_RULES_LENGTH,
   MAX_TOOL_OUTPUT_BYTES,
   PROTOCOL_VERSION,
+  SESSION_ALLOW_TTL_MS,
   truncateToolOutput,
   WS_CLOSE_CODES,
   type AgentToolName,
-  type ApprovalMode,
+  type ApprovalStatus,
   type ErrorCode,
   type ErrorFrame,
   type HelloAckFrame,
   type HelloFrame,
   type MachineInfo,
+  type PendingApprovalPublic,
+  type PendingApprovalSummary,
   type ProtocolError,
+  type ReviewedToolName,
+  type ReviewerErrorPolicy,
+  type SessionAllowRulePublic,
   type ToolCallFrame,
   type ToolCancelFrame,
   type ToolName,
@@ -81,6 +89,7 @@ interface UserSettingsRow {
   id: number;
   approval_mode: string;
   reviewer_enabled: number;
+  reviewer_error_policy: string | null;
   reviewer_model: string;
   reviewer_api_key_enc: string | null;
   reviewer_api_key_hint: string | null;
@@ -88,9 +97,38 @@ interface UserSettingsRow {
   updated_at: string;
 }
 
+interface PendingApprovalRow {
+  [key: string]: SqlStorageValue;
+  approval_id: string;
+  device_id: string;
+  machine_name: string;
+  tool: string;
+  args_hash: string;
+  status: string;
+  ai_risk: string;
+  ai_reason: string;
+  scope_key: string;
+  scope_label: string;
+  summary_json: string;
+  created_at: string;
+  expires_at: string;
+}
+
+interface SessionAllowRuleRow {
+  [key: string]: SqlStorageValue;
+  rule_id: string;
+  device_id: string;
+  machine_name: string;
+  tool: string;
+  scope_key: string;
+  scope_label: string;
+  created_at: string;
+  expires_at: string;
+}
+
 export interface UpdateUserSettingsInput {
-  approval_mode?: ApprovalMode;
   reviewer_enabled?: boolean;
+  reviewer_error_policy?: ReviewerErrorPolicy;
   reviewer_model?: string;
   /** Non-empty plaintext API key to encrypt and store; omit/undefined to preserve existing key. */
   reviewer_api_key?: string;
@@ -100,13 +138,67 @@ export interface UpdateUserSettingsInput {
 }
 
 export interface ReviewerRuntimeConfig {
-  approval_mode: ApprovalMode;
   reviewer_enabled: boolean;
+  reviewer_error_policy: ReviewerErrorPolicy;
   reviewer_model: string;
   has_api_key: boolean;
   api_key: string | null;
   decrypt_error: boolean;
   reviewer_custom_rules: string;
+}
+
+export interface CreateAndAwaitApprovalInput {
+  approvalId: string;
+  deviceId: string;
+  machineName: string;
+  tool: ReviewedToolName;
+  argsHash: string;
+  scopeKey: string;
+  scopeLabel: string;
+  summary: PendingApprovalSummary;
+  aiRisk: string;
+  aiReason: string;
+  syncWaitMs?: number;
+  ttlMs?: number;
+}
+
+export type AwaitApprovalResult =
+  | { outcome: "approved" }
+  | { outcome: "denied" }
+  | { outcome: "timeout"; approval: PendingApprovalPublic };
+
+export type DecideApprovalResult =
+  | {
+      ok: true;
+      mode: "sync_resumed" | "async_ready";
+      decision: "approve" | "deny";
+      approval_id: string;
+      tool: ReviewedToolName;
+      machine_name: string;
+      session_rule_created: boolean;
+    }
+  | {
+      ok: false;
+      reason: "not_found" | "already_decided";
+      status?: ApprovalStatus;
+    };
+
+export type ConsumeApprovalResult =
+  | { status: "consumed"; approvalId: string }
+  | { status: "none" }
+  | { status: "pending"; approval: PendingApprovalPublic }
+  | { status: "denied" }
+  | { status: "expired" }
+  | { status: "mismatch" };
+
+export type ResolveTargetMachineResult =
+  | { ok: true; deviceId: string; machineName: string }
+  | { ok: false; error: ProtocolError; deviceId?: string; machineName?: string };
+
+interface PendingApprovalWaiter {
+  approvalId: string;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (decision: "approved" | "denied" | "timeout") => void;
 }
 
 export interface UpsertMachineInput {
@@ -161,6 +253,7 @@ interface PendingCall {
 export class UserHubDO extends DurableObject<TetherEnv> {
   // Active only during in-flight RPC calls (DO never hibernates while an RPC Promise is pending).
   private readonly pendingCalls = new Map<string, PendingCall>();
+  private readonly pendingApprovalWaiters = new Map<string, PendingApprovalWaiter>();
 
   constructor(ctx: DurableObjectState, env: TetherEnv) {
     super(ctx, env);
@@ -198,13 +291,61 @@ export class UserHubDO extends DurableObject<TetherEnv> {
         id INTEGER PRIMARY KEY CHECK (id = 1),
         approval_mode TEXT NOT NULL DEFAULT 'strict' CHECK (approval_mode IN ('strict', 'balanced', 'auto')),
         reviewer_enabled INTEGER NOT NULL DEFAULT 0 CHECK (reviewer_enabled IN (0, 1)),
+        reviewer_error_policy TEXT NOT NULL DEFAULT 'ask' CHECK (reviewer_error_policy IN ('ask', 'deny')),
         reviewer_model TEXT NOT NULL DEFAULT 'gemini-3.5-flash-lite',
         reviewer_api_key_enc TEXT,
         reviewer_api_key_hint TEXT,
         reviewer_custom_rules TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS pending_approvals (
+        approval_id TEXT PRIMARY KEY,
+        device_id TEXT NOT NULL,
+        machine_name TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        args_hash TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied')),
+        ai_risk TEXT NOT NULL,
+        ai_reason TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        scope_label TEXT NOT NULL,
+        summary_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_pending_approvals_lookup
+        ON pending_approvals(device_id, tool, args_hash, status);
+
+      CREATE INDEX IF NOT EXISTS idx_pending_approvals_expires
+        ON pending_approvals(expires_at);
+
+      CREATE TABLE IF NOT EXISTS session_allow_rules (
+        rule_id TEXT PRIMARY KEY,
+        device_id TEXT NOT NULL,
+        machine_name TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        scope_label TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        UNIQUE(device_id, tool, scope_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_session_allow_expires
+        ON session_allow_rules(expires_at);
     `);
+
+    // Backfill reviewer_error_policy column on pre-existing user_settings tables cleanly.
+    const cols = this.ctx.storage.sql
+      .exec<{ name: string }>("PRAGMA table_info(user_settings)")
+      .toArray();
+    if (!cols.some((c) => c.name === "reviewer_error_policy")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE user_settings ADD COLUMN reviewer_error_policy TEXT NOT NULL DEFAULT 'ask'",
+      );
+    }
   }
 
   /**
@@ -490,12 +631,26 @@ export class UserHubDO extends DurableObject<TetherEnv> {
         ? rawMachine.trim()
         : undefined;
 
-    // Strip `machine` routing argument before forwarding to local Agent.
+    // Strip `machine` routing argument and `approval_id` before forwarding to local Agent.
     const forwardArgs: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(params.args)) {
-      if (k !== "machine") {
+      if (k !== "machine" && k !== "approval_id") {
         forwardArgs[k] = v;
       }
+    }
+
+    // Translate MCP `bash_cancel` into Agent wire `bash_status` with `cancel: true`
+    // so existing local Go agents work seamlessly while MCP annotations stay 100% honest.
+    let agentTool: AgentToolName;
+    let agentArgs: Record<string, unknown> = forwardArgs;
+    if (params.tool === "bash_cancel") {
+      agentTool = "bash_status";
+      agentArgs = {
+        job_id: forwardArgs.job_id,
+        cancel: true,
+      };
+    } else {
+      agentTool = params.tool as AgentToolName;
     }
 
     const resolved = this.resolveTargetMachine(requestedMachine);
@@ -527,8 +682,8 @@ export class UserHubDO extends DurableObject<TetherEnv> {
     const frame: ToolCallFrame = {
       type: "tool_call",
       call_id: params.callId,
-      tool: params.tool,
-      args: forwardArgs,
+      tool: agentTool,
+      args: agentArgs,
       timeout_ms: effectiveTimeoutMs,
     };
 
@@ -565,7 +720,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
         ws,
         deviceId,
         machineName,
-        tool: params.tool as AgentToolName,
+        tool: agentTool,
         startedAt,
         timer,
         resolve,
@@ -612,6 +767,31 @@ export class UserHubDO extends DurableObject<TetherEnv> {
     return result;
   }
 
+  /**
+   * Resolves the target online machine without invoking any tool yet,
+   * so MCP review and out-of-band approval can bind to an exact device_id.
+   */
+  async resolveTargetMachineInfo(requestedMachine?: string): Promise<ResolveTargetMachineResult> {
+    const trimmed =
+      typeof requestedMachine === "string" && requestedMachine.trim().length > 0
+        ? requestedMachine.trim()
+        : undefined;
+    const resolved = this.resolveTargetMachine(trimmed);
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        error: resolved.error,
+        deviceId: resolved.deviceId,
+        machineName: resolved.machineName,
+      };
+    }
+    return {
+      ok: true,
+      deviceId: resolved.deviceId,
+      machineName: resolved.machineName,
+    };
+  }
+
   private getSettingsRow(): UserSettingsRow | undefined {
     return this.ctx.storage.sql
       .exec<UserSettingsRow>("SELECT * FROM user_settings WHERE id = 1")
@@ -621,8 +801,8 @@ export class UserHubDO extends DurableObject<TetherEnv> {
   private rowToPublicSettings(row: UserSettingsRow | undefined): UserSettingsPublic {
     if (!row) {
       return {
-        approval_mode: DEFAULT_APPROVAL_MODE,
         reviewer_enabled: false,
+        reviewer_error_policy: DEFAULT_REVIEWER_ERROR_POLICY,
         reviewer_model: DEFAULT_REVIEWER_MODEL,
         has_api_key: false,
         api_key_hint: null,
@@ -633,8 +813,10 @@ export class UserHubDO extends DurableObject<TetherEnv> {
 
     const hasKey = Boolean(row.reviewer_api_key_enc);
     return {
-      approval_mode: isApprovalMode(row.approval_mode) ? row.approval_mode : DEFAULT_APPROVAL_MODE,
       reviewer_enabled: row.reviewer_enabled === 1,
+      reviewer_error_policy: isReviewerErrorPolicy(row.reviewer_error_policy)
+        ? row.reviewer_error_policy
+        : DEFAULT_REVIEWER_ERROR_POLICY,
       reviewer_model: isValidReviewerModel(row.reviewer_model)
         ? row.reviewer_model
         : DEFAULT_REVIEWER_MODEL,
@@ -653,21 +835,21 @@ export class UserHubDO extends DurableObject<TetherEnv> {
     const existing = this.getSettingsRow();
     const now = new Date().toISOString();
 
-    const nextMode: ApprovalMode =
-      input.approval_mode !== undefined
-        ? isApprovalMode(input.approval_mode)
-          ? input.approval_mode
-          : DEFAULT_APPROVAL_MODE
-        : existing && isApprovalMode(existing.approval_mode)
-          ? existing.approval_mode
-          : DEFAULT_APPROVAL_MODE;
-
     const nextEnabled: boolean =
       input.reviewer_enabled !== undefined
         ? Boolean(input.reviewer_enabled)
         : existing
           ? existing.reviewer_enabled === 1
           : false;
+
+    const nextErrorPolicy: ReviewerErrorPolicy =
+      input.reviewer_error_policy !== undefined
+        ? isReviewerErrorPolicy(input.reviewer_error_policy)
+          ? input.reviewer_error_policy
+          : DEFAULT_REVIEWER_ERROR_POLICY
+        : existing && isReviewerErrorPolicy(existing.reviewer_error_policy)
+          ? existing.reviewer_error_policy
+          : DEFAULT_REVIEWER_ERROR_POLICY;
 
     const nextModel: string =
       input.reviewer_model !== undefined
@@ -698,21 +880,23 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       nextKeyHint = maskApiKey(input.reviewer_api_key);
     }
 
+    // Legacy `approval_mode` column is always persisted as 'strict' for schema compatibility.
     this.ctx.storage.sql.exec(
       `INSERT INTO user_settings (
-        id, approval_mode, reviewer_enabled, reviewer_model,
+        id, approval_mode, reviewer_enabled, reviewer_error_policy, reviewer_model,
         reviewer_api_key_enc, reviewer_api_key_hint, reviewer_custom_rules, updated_at
-      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (1, 'strict', ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
-        approval_mode = excluded.approval_mode,
+        approval_mode = 'strict',
         reviewer_enabled = excluded.reviewer_enabled,
+        reviewer_error_policy = excluded.reviewer_error_policy,
         reviewer_model = excluded.reviewer_model,
         reviewer_api_key_enc = excluded.reviewer_api_key_enc,
         reviewer_api_key_hint = excluded.reviewer_api_key_hint,
         reviewer_custom_rules = excluded.reviewer_custom_rules,
         updated_at = excluded.updated_at`,
-      nextMode,
       nextEnabled ? 1 : 0,
+      nextErrorPolicy,
       nextModel,
       nextKeyEnc,
       nextKeyHint,
@@ -736,8 +920,8 @@ export class UserHubDO extends DurableObject<TetherEnv> {
 
     if (!shouldDecrypt || !row?.reviewer_api_key_enc) {
       return {
-        approval_mode: pub.approval_mode,
         reviewer_enabled: pub.reviewer_enabled,
+        reviewer_error_policy: pub.reviewer_error_policy,
         reviewer_model: pub.reviewer_model,
         has_api_key: pub.has_api_key,
         api_key: null,
@@ -755,14 +939,432 @@ export class UserHubDO extends DurableObject<TetherEnv> {
     }
 
     return {
-      approval_mode: pub.approval_mode,
       reviewer_enabled: pub.reviewer_enabled,
+      reviewer_error_policy: pub.reviewer_error_policy,
       reviewer_model: pub.reviewer_model,
       has_api_key: true,
       api_key: decrypted,
       decrypt_error: decrypted === null,
       reviewer_custom_rules: pub.reviewer_custom_rules,
     };
+  }
+
+  // ============================================================================
+  // Out-of-Band Human Approval & Session Allowlist (Option A, Zero Polling)
+  // ============================================================================
+
+  private pruneExpiredApprovalsAndRules(nowIso = new Date().toISOString()): void {
+    this.ctx.storage.sql.exec("DELETE FROM pending_approvals WHERE expires_at <= ?", nowIso);
+    this.ctx.storage.sql.exec("DELETE FROM session_allow_rules WHERE expires_at <= ?", nowIso);
+  }
+
+  private rowToPendingApprovalPublic(row: PendingApprovalRow): PendingApprovalPublic {
+    let summary: PendingApprovalSummary = {};
+    try {
+      const parsed = JSON.parse(row.summary_json) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        summary = parsed as PendingApprovalSummary;
+      }
+    } catch {
+      summary = {};
+    }
+    return {
+      approval_id: row.approval_id,
+      device_id: row.device_id,
+      machine_name: row.machine_name,
+      tool: row.tool as ReviewedToolName,
+      status: row.status as ApprovalStatus,
+      ai_risk: row.ai_risk,
+      ai_reason: row.ai_reason,
+      scope_key: row.scope_key,
+      scope_label: row.scope_label,
+      summary,
+      created_at: row.created_at,
+      expires_at: row.expires_at,
+    };
+  }
+
+  private rowToSessionRulePublic(row: SessionAllowRuleRow): SessionAllowRulePublic {
+    return {
+      rule_id: row.rule_id,
+      device_id: row.device_id,
+      machine_name: row.machine_name,
+      tool: row.tool as ReviewedToolName,
+      scope_key: row.scope_key,
+      scope_label: row.scope_label,
+      created_at: row.created_at,
+      expires_at: row.expires_at,
+    };
+  }
+
+  /**
+   * Creates an ephemeral pending approval record (TTL 5 min, zero D1/KV) and waits
+   * synchronously for up to `syncWaitMs` (default 12s) on an in-memory Promise.
+   *
+   * - If approved/denied during the sync window, the record is immediately deleted.
+   * - If timed out, the record stays pending until `expires_at` for async Web approval.
+   */
+  async createAndAwaitApproval(input: CreateAndAwaitApprovalInput): Promise<AwaitApprovalResult> {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const ttlMs = Math.min(Math.max(5_000, input.ttlMs ?? APPROVAL_TTL_MS), 15 * 60 * 1000);
+    const expiresIso = new Date(nowMs + ttlMs).toISOString();
+    const syncWaitMs = Math.min(Math.max(10, input.syncWaitMs ?? APPROVAL_SYNC_WAIT_MS), 15_000);
+
+    this.pruneExpiredApprovalsAndRules(nowIso);
+
+    const summaryJson = JSON.stringify(input.summary ?? {});
+    this.ctx.storage.sql.exec(
+      `INSERT INTO pending_approvals (
+        approval_id, device_id, machine_name, tool, args_hash, status,
+        ai_risk, ai_reason, scope_key, scope_label, summary_json,
+        created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`,
+      input.approvalId,
+      input.deviceId,
+      input.machineName,
+      input.tool,
+      input.argsHash,
+      input.aiRisk,
+      input.aiReason,
+      input.scopeKey,
+      input.scopeLabel,
+      summaryJson,
+      nowIso,
+      expiresIso,
+    );
+
+    const decision = await new Promise<"approved" | "denied" | "timeout">((resolve) => {
+      const timer = setTimeout(() => {
+        const w = this.pendingApprovalWaiters.get(input.approvalId);
+        if (!w) {
+          return;
+        }
+        this.pendingApprovalWaiters.delete(input.approvalId);
+        resolve("timeout");
+      }, syncWaitMs);
+
+      this.pendingApprovalWaiters.set(input.approvalId, {
+        approvalId: input.approvalId,
+        timer,
+        resolve,
+      });
+    });
+
+    if (decision === "approved") {
+      return { outcome: "approved" };
+    }
+    if (decision === "denied") {
+      return { outcome: "denied" };
+    }
+
+    return {
+      outcome: "timeout",
+      approval: {
+        approval_id: input.approvalId,
+        device_id: input.deviceId,
+        machine_name: input.machineName,
+        tool: input.tool,
+        status: "pending",
+        ai_risk: input.aiRisk,
+        ai_reason: input.aiReason,
+        scope_key: input.scopeKey,
+        scope_label: input.scopeLabel,
+        summary: input.summary,
+        created_at: nowIso,
+        expires_at: expiresIso,
+      },
+    };
+  }
+
+  /**
+   * Records a user's out-of-band Web approval or denial.
+   * Wakes an active sync waiter immediately (and purges the row) or transitions
+   * an async pending approval to `approved`/`denied` while clearing preview text.
+   */
+  async decideApproval(input: {
+    approvalId: string;
+    decision: "approve" | "deny";
+    allowSimilar?: boolean;
+  }): Promise<DecideApprovalResult> {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    this.pruneExpiredApprovalsAndRules(nowIso);
+
+    const row = this.ctx.storage.sql
+      .exec<PendingApprovalRow>(
+        "SELECT * FROM pending_approvals WHERE approval_id = ? AND expires_at > ?",
+        input.approvalId,
+        nowIso,
+      )
+      .toArray()[0];
+
+    if (!row) {
+      return { ok: false, reason: "not_found" };
+    }
+
+    if (row.status !== "pending") {
+      return { ok: false, reason: "already_decided", status: row.status as ApprovalStatus };
+    }
+
+    let sessionRuleCreated = false;
+    if (input.decision === "approve" && input.allowSimilar && row.scope_key) {
+      const ruleId = crypto.randomUUID();
+      const ruleExpiresIso = new Date(nowMs + SESSION_ALLOW_TTL_MS).toISOString();
+      this.ctx.storage.sql.exec(
+        `INSERT INTO session_allow_rules (
+          rule_id, device_id, machine_name, tool, scope_key, scope_label, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, tool, scope_key) DO UPDATE SET
+          rule_id = excluded.rule_id,
+          machine_name = excluded.machine_name,
+          scope_label = excluded.scope_label,
+          created_at = excluded.created_at,
+          expires_at = excluded.expires_at`,
+        ruleId,
+        row.device_id,
+        row.machine_name,
+        row.tool,
+        row.scope_key,
+        row.scope_label,
+        nowIso,
+        ruleExpiresIso,
+      );
+      sessionRuleCreated = true;
+    }
+
+    const waiter = this.pendingApprovalWaiters.get(input.approvalId);
+    if (waiter) {
+      this.pendingApprovalWaiters.delete(input.approvalId);
+      clearTimeout(waiter.timer);
+      // Immediately purge row on sync resolution so zero payload persists.
+      this.ctx.storage.sql.exec("DELETE FROM pending_approvals WHERE approval_id = ?", input.approvalId);
+      waiter.resolve(input.decision === "approve" ? "approved" : "denied");
+      return {
+        ok: true,
+        mode: "sync_resumed",
+        decision: input.decision,
+        approval_id: input.approvalId,
+        tool: row.tool as ReviewedToolName,
+        machine_name: row.machine_name,
+        session_rule_created: sessionRuleCreated,
+      };
+    }
+
+    // Async path: strip preview content immediately; retain only metadata + hash until consumed/expired.
+    const nextStatus: ApprovalStatus = input.decision === "approve" ? "approved" : "denied";
+    this.ctx.storage.sql.exec(
+      "UPDATE pending_approvals SET status = ?, summary_json = '{}' WHERE approval_id = ? AND status = 'pending'",
+      nextStatus,
+      input.approvalId,
+    );
+
+    return {
+      ok: true,
+      mode: "async_ready",
+      decision: input.decision,
+      approval_id: input.approvalId,
+      tool: row.tool as ReviewedToolName,
+      machine_name: row.machine_name,
+      session_rule_created: sessionRuleCreated,
+    };
+  }
+
+  /**
+   * Atomically verifies and consumes a one-time approved action, preventing replay
+   * and rejecting any parameter/device/tool tampering (`mismatch`).
+   */
+  async consumeApproval(input: {
+    approvalId?: string;
+    deviceId: string;
+    tool: ReviewedToolName;
+    argsHash: string;
+  }): Promise<ConsumeApprovalResult> {
+    const nowIso = new Date().toISOString();
+    this.pruneExpiredApprovalsAndRules(nowIso);
+
+    if (input.approvalId) {
+      const row = this.ctx.storage.sql
+        .exec<PendingApprovalRow>(
+          "SELECT * FROM pending_approvals WHERE approval_id = ? AND expires_at > ?",
+          input.approvalId,
+          nowIso,
+        )
+        .toArray()[0];
+
+      if (!row) {
+        return { status: "expired" };
+      }
+      if (
+        row.device_id !== input.deviceId ||
+        row.tool !== input.tool ||
+        row.args_hash !== input.argsHash
+      ) {
+        return { status: "mismatch" };
+      }
+      if (row.status === "pending") {
+        return { status: "pending", approval: this.rowToPendingApprovalPublic(row) };
+      }
+      if (row.status === "denied") {
+        this.ctx.storage.sql.exec("DELETE FROM pending_approvals WHERE approval_id = ?", row.approval_id);
+        return { status: "denied" };
+      }
+
+      const deleted = this.ctx.storage.sql
+        .exec<{ approval_id: string }>(
+          "DELETE FROM pending_approvals WHERE approval_id = ? AND status = 'approved' RETURNING approval_id",
+          row.approval_id,
+        )
+        .toArray()[0];
+      if (!deleted) {
+        return { status: "expired" };
+      }
+      return { status: "consumed", approvalId: deleted.approval_id };
+    }
+
+    // No explicit approval_id: match an already-approved unconsumed action with identical (device, tool, argsHash).
+    const match = this.ctx.storage.sql
+      .exec<{ approval_id: string }>(
+        `SELECT approval_id FROM pending_approvals
+         WHERE device_id = ? AND tool = ? AND args_hash = ? AND status = 'approved' AND expires_at > ?
+         ORDER BY created_at ASC LIMIT 1`,
+        input.deviceId,
+        input.tool,
+        input.argsHash,
+        nowIso,
+      )
+      .toArray()[0];
+
+    if (!match) {
+      return { status: "none" };
+    }
+
+    const deleted = this.ctx.storage.sql
+      .exec<{ approval_id: string }>(
+        "DELETE FROM pending_approvals WHERE approval_id = ? AND status = 'approved' RETURNING approval_id",
+        match.approval_id,
+      )
+      .toArray()[0];
+
+    if (!deleted) {
+      return { status: "none" };
+    }
+    return { status: "consumed", approvalId: deleted.approval_id };
+  }
+
+  async getPendingApproval(approvalId: string): Promise<PendingApprovalPublic | null> {
+    const nowIso = new Date().toISOString();
+    this.pruneExpiredApprovalsAndRules(nowIso);
+    const row = this.ctx.storage.sql
+      .exec<PendingApprovalRow>(
+        "SELECT * FROM pending_approvals WHERE approval_id = ? AND expires_at > ?",
+        approvalId,
+        nowIso,
+      )
+      .toArray()[0];
+    return row ? this.rowToPendingApprovalPublic(row) : null;
+  }
+
+  async listPendingApprovals(): Promise<PendingApprovalPublic[]> {
+    const nowIso = new Date().toISOString();
+    this.pruneExpiredApprovalsAndRules(nowIso);
+    const rows = this.ctx.storage.sql
+      .exec<PendingApprovalRow>(
+        "SELECT * FROM pending_approvals WHERE status = 'pending' AND expires_at > ? ORDER BY created_at DESC LIMIT 20",
+        nowIso,
+      )
+      .toArray();
+    return rows.map((r) => this.rowToPendingApprovalPublic(r));
+  }
+
+  async hasActiveSessionAllowRule(input: {
+    deviceId: string;
+    tool: ReviewedToolName;
+    scopeKey: string;
+  }): Promise<boolean> {
+    if (!input.scopeKey) {
+      return false;
+    }
+    const nowIso = new Date().toISOString();
+    this.pruneExpiredApprovalsAndRules(nowIso);
+    const row = this.ctx.storage.sql
+      .exec<{ rule_id: string }>(
+        `SELECT rule_id FROM session_allow_rules
+         WHERE device_id = ? AND tool = ? AND scope_key = ? AND expires_at > ?
+         LIMIT 1`,
+        input.deviceId,
+        input.tool,
+        input.scopeKey,
+        nowIso,
+      )
+      .toArray()[0];
+    return Boolean(row);
+  }
+
+  async listSessionAllowRules(): Promise<SessionAllowRulePublic[]> {
+    const nowIso = new Date().toISOString();
+    this.pruneExpiredApprovalsAndRules(nowIso);
+    const rows = this.ctx.storage.sql
+      .exec<SessionAllowRuleRow>(
+        "SELECT * FROM session_allow_rules WHERE expires_at > ? ORDER BY created_at DESC LIMIT 50",
+        nowIso,
+      )
+      .toArray();
+    return rows.map((r) => this.rowToSessionRulePublic(r));
+  }
+
+  async revokeSessionAllowRule(ruleId: string): Promise<boolean> {
+    const row = this.ctx.storage.sql
+      .exec<{ rule_id: string }>(
+        "DELETE FROM session_allow_rules WHERE rule_id = ? RETURNING rule_id",
+        ruleId,
+      )
+      .toArray()[0];
+    return Boolean(row);
+  }
+
+  async clearSessionAllowRules(): Promise<{ cleared: number }> {
+    const rows = this.ctx.storage.sql
+      .exec<{ rule_id: string }>("DELETE FROM session_allow_rules RETURNING rule_id")
+      .toArray();
+    return { cleared: rows.length };
+  }
+
+  /**
+   * Completely purges all per-user Durable Object state and disconnects all active agents
+   * for self-service account deletion (M4 compliance).
+   */
+  async deleteAllUserData(): Promise<{ closedSockets: number }> {
+    // Reject all in-flight approval waiters immediately.
+    for (const [id, waiter] of this.pendingApprovalWaiters.entries()) {
+      clearTimeout(waiter.timer);
+      this.pendingApprovalWaiters.delete(id);
+      waiter.resolve("denied");
+    }
+
+    // Disconnect every active Agent socket with 4001 DEVICE_REVOKED.
+    const sockets = this.ctx.getWebSockets();
+    for (const ws of sockets) {
+      this.failPendingCallsForSocket(ws, ERROR_CODES.DEVICE_REVOKED, "Account deleted");
+      this.safeSendJson(ws, {
+        type: "error",
+        code: ERROR_CODES.DEVICE_REVOKED,
+        message: "Account deleted by user",
+        fatal: true,
+      } satisfies ErrorFrame);
+      try {
+        ws.close(WS_CLOSE_CODES.DEVICE_REVOKED, "DEVICE_REVOKED");
+      } catch {
+        // Ignore already-closed sockets
+      }
+    }
+
+    this.ctx.storage.sql.exec("DELETE FROM pending_approvals");
+    this.ctx.storage.sql.exec("DELETE FROM session_allow_rules");
+    this.ctx.storage.sql.exec("DELETE FROM machines");
+    this.ctx.storage.sql.exec("DELETE FROM user_settings");
+
+    return { closedSockets: sockets.length };
   }
 
   override async webSocketMessage(

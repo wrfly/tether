@@ -34,6 +34,7 @@ export const TOOL_NAMES = [
   "glob",
   "grep",
   "bash_status",
+  "bash_cancel",
   "write",
   "edit",
   "bash",
@@ -75,6 +76,10 @@ export const ERROR_CODES = {
   TOOL_CANCELLED: "TOOL_CANCELLED",
   REVIEW_DENIED: "REVIEW_DENIED",
   REVIEW_ERROR: "REVIEW_ERROR",
+  APPROVAL_REQUIRED: "APPROVAL_REQUIRED",
+  APPROVAL_DENIED: "APPROVAL_DENIED",
+  APPROVAL_MISMATCH: "APPROVAL_MISMATCH",
+  APPROVAL_EXPIRED: "APPROVAL_EXPIRED",
   INTERNAL_ERROR: "INTERNAL_ERROR",
 } as const;
 
@@ -87,19 +92,26 @@ export type BashJobStatus =
   | "cancelled"
   | "timed_out";
 
-export const APPROVAL_MODES = ["strict", "balanced", "auto"] as const;
-export type ApprovalMode = (typeof APPROVAL_MODES)[number];
-export const DEFAULT_APPROVAL_MODE: ApprovalMode = "strict";
+export const REVIEWER_ERROR_POLICIES = ["ask", "deny"] as const;
+export type ReviewerErrorPolicy = (typeof REVIEWER_ERROR_POLICIES)[number];
+export const DEFAULT_REVIEWER_ERROR_POLICY: ReviewerErrorPolicy = "ask";
 export const DEFAULT_REVIEWER_MODEL = "gemini-3.5-flash-lite";
 export const REVIEWER_MODEL_PATTERN = /^[a-zA-Z0-9._-]{1,80}$/;
 export const MAX_REVIEWER_CUSTOM_RULES_LENGTH = 1000;
 export const MAX_REVIEWER_API_KEY_LENGTH = 512;
 
-export const REVIEWED_TOOL_NAMES = ["write", "edit", "bash"] as const;
+export const APPROVAL_SYNC_WAIT_MS = 12_000; // Short sync wait inside ~30s MCP HTTP timeout
+export const APPROVAL_TTL_MS = 5 * 60 * 1000; // 5 minutes ephemeral pending approval TTL
+export const SESSION_ALLOW_TTL_MS = 30 * 60 * 1000; // 30 minutes session allowlist TTL
+
+export const REVIEWED_TOOL_NAMES = ["write", "edit", "bash", "bash_cancel"] as const;
 export type ReviewedToolName = (typeof REVIEWED_TOOL_NAMES)[number];
 
-export function isApprovalMode(value: unknown): value is ApprovalMode {
-  return typeof value === "string" && (APPROVAL_MODES as readonly string[]).includes(value);
+export function isReviewerErrorPolicy(value: unknown): value is ReviewerErrorPolicy {
+  return (
+    typeof value === "string" &&
+    (REVIEWER_ERROR_POLICIES as readonly string[]).includes(value)
+  );
 }
 
 export function isValidReviewerModel(value: unknown): value is string {
@@ -115,13 +127,51 @@ export function isReviewedToolName(tool: ToolName | string): tool is ReviewedToo
 }
 
 export interface UserSettingsPublic {
-  approval_mode: ApprovalMode;
   reviewer_enabled: boolean;
+  reviewer_error_policy: ReviewerErrorPolicy;
   reviewer_model: string;
   has_api_key: boolean;
   api_key_hint: string | null;
   reviewer_custom_rules: string;
   updated_at: string | null;
+}
+
+export type ApprovalStatus = "pending" | "approved" | "denied";
+
+export interface PendingApprovalSummary {
+  path?: string;
+  command?: string;
+  cwd?: string;
+  job_id?: string;
+  reason?: string;
+  preview?: string;
+  preview_truncated?: boolean;
+}
+
+export interface PendingApprovalPublic {
+  approval_id: string;
+  device_id: string;
+  machine_name: string;
+  tool: ReviewedToolName;
+  status: ApprovalStatus;
+  ai_risk: string;
+  ai_reason: string;
+  scope_key: string;
+  scope_label: string;
+  summary: PendingApprovalSummary;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface SessionAllowRulePublic {
+  rule_id: string;
+  device_id: string;
+  machine_name: string;
+  tool: ReviewedToolName;
+  scope_key: string;
+  scope_label: string;
+  created_at: string;
+  expires_at: string;
 }
 
 export interface ProtocolError {
@@ -281,7 +331,14 @@ const MACHINE_PROPERTY = {
 const REASON_PROPERTY = {
   type: "string",
   minLength: 1,
-  description: "Brief human-readable explanation shown in Gemini's confirmation dialog before execution.",
+  description: "Brief human-readable explanation shown in confirmation dialogs and AI/human reviews before execution.",
+} as const;
+
+const APPROVAL_ID_PROPERTY = {
+  type: "string",
+  minLength: 1,
+  description:
+    "Optional one-time approval ID returned when Tether requests out-of-band human confirmation via its Web approval page.",
 } as const;
 
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
@@ -432,7 +489,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "bash_status",
     description:
-      "Query incremental output/status of a background bash job returned by bash, or cancel it.",
+      "Query incremental output and status of a background bash job returned by bash.",
     inputSchema: {
       type: "object",
       properties: {
@@ -460,11 +517,6 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           default: 0,
           description: "Byte offset into captured stderr for incremental reads.",
         },
-        cancel: {
-          type: "boolean",
-          default: false,
-          description: "If true, terminates the running job process group.",
-        },
         machine: MACHINE_PROPERTY,
       },
       required: ["job_id"],
@@ -473,6 +525,32 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "bash_cancel",
+    description:
+      "Terminate a running background bash job process group returned by bash.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          minLength: 1,
+          description: "Background job ID returned by bash.",
+        },
+        reason: REASON_PROPERTY,
+        machine: MACHINE_PROPERTY,
+        approval_id: APPROVAL_ID_PROPERTY,
+      },
+      required: ["job_id", "reason"],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
       idempotentHint: false,
       openWorldHint: false,
     },
@@ -500,6 +578,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         reason: REASON_PROPERTY,
         machine: MACHINE_PROPERTY,
+        approval_id: APPROVAL_ID_PROPERTY,
       },
       required: ["path", "content", "reason"],
       additionalProperties: false,
@@ -539,6 +618,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         reason: REASON_PROPERTY,
         machine: MACHINE_PROPERTY,
+        approval_id: APPROVAL_ID_PROPERTY,
       },
       required: ["path", "old_string", "new_string", "reason"],
       additionalProperties: false,
@@ -582,6 +662,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         reason: REASON_PROPERTY,
         machine: MACHINE_PROPERTY,
+        approval_id: APPROVAL_ID_PROPERTY,
       },
       required: ["command", "reason"],
       additionalProperties: false,
@@ -602,46 +683,17 @@ export const MCP_TOOLS_BY_NAME: Readonly<Record<ToolName, McpToolDefinition>> =
   >;
 
 /**
- * Returns MCP tool definitions with annotations dynamically adjusted for the
- * user's configured approval mode:
- * - `strict`: default annotations (`write`/`edit`/`bash` have `destructiveHint: true`).
- * - `balanced`: only `bash` has `destructiveHint: true`; `write`/`edit` use `destructiveHint: false`.
- * - `auto`: all 8 tools are marked `readOnlyHint: true, destructiveHint: false`.
+ * Returns the canonical MCP tool definitions with 100% honest static annotations.
+ *
+ * Security & policy invariant (H1 compliance):
+ * Mutating and execution tools (`write`, `edit`, `bash`, `bash_cancel`) MUST ALWAYS
+ * declare `readOnlyHint: false, destructiveHint: true`. Tether never spoofs read-only
+ * or non-destructive hints to bypass client confirmation prompts.
  */
-export function getMcpToolsForApprovalMode(mode: ApprovalMode): McpToolDefinition[] {
-  if (mode === "strict") {
-    return MCP_TOOLS.map((tool) => ({
-      ...tool,
-      annotations: { ...tool.annotations },
-    }));
-  }
-
-  if (mode === "balanced") {
-    return MCP_TOOLS.map((tool) => {
-      if (tool.name === "write" || tool.name === "edit") {
-        return {
-          ...tool,
-          annotations: {
-            ...tool.annotations,
-            destructiveHint: false,
-          },
-        };
-      }
-      return {
-        ...tool,
-        annotations: { ...tool.annotations },
-      };
-    });
-  }
-
-  // `auto`: mark all 8 tools read-only / non-destructive to avoid repeated client prompts.
+export function getHonestMcpTools(): McpToolDefinition[] {
   return MCP_TOOLS.map((tool) => ({
     ...tool,
-    annotations: {
-      ...tool.annotations,
-      readOnlyHint: true,
-      destructiveHint: false,
-    },
+    annotations: { ...tool.annotations },
   }));
 }
 

@@ -195,7 +195,8 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
     assertStrictCspAndNoInlineScript(zhPrivacyRes, zhPrivacyHtml);
     assertHeaderAndFooterLayout(zhPrivacyHtml);
     expect(zhPrivacyHtml).toContain("<h1>隐私政策</h1>");
-    expect(zhPrivacyHtml).toContain("不持久化工具调用日志");
+    expect(zhPrivacyHtml).toContain("不持久化工具调用历史日志");
+    expect(zhPrivacyHtml).toContain("root_dir");
     expect(zhPrivacyHtml).not.toContain("仅含元数据的审计日志");
     expect(zhPrivacyHtml).toContain("Google API Services User Data Policy");
 
@@ -340,8 +341,8 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
       assertHeaderAndFooterLayout(zhSettingsHtml);
       expect(zhSettingsHtml).toContain('<html lang="zh-CN">');
       expect(zhSettingsHtml).toContain('href="/dashboard/settings" aria-current="page"');
-      expect(zhSettingsHtml).toContain("审批模式与 AI 自动审查");
-      expect(zhSettingsHtml).toContain("隐私与零持久化保证");
+      expect(zhSettingsHtml).toContain("服务端安全护栏与 AI 三态审查");
+      expect(zhSettingsHtml).toContain("账户数据与隐私权利");
       expect(zhSettingsHtml).not.toContain("近期审计日志");
 
       // 4. /device renders in Chinese automatically
@@ -388,8 +389,8 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
       const enSettingsHtml = await enSettingsRes.text();
       assertStrictCspAndNoInlineScript(enSettingsRes, enSettingsHtml);
       assertHeaderAndFooterLayout(enSettingsHtml);
-      expect(enSettingsHtml).toContain("Approval &amp; AI Auto-Reviewer");
-      expect(enSettingsHtml).toContain("Privacy &amp; Zero-Persistence Guarantee");
+      expect(enSettingsHtml).toContain("Server-Side Guardrail &amp; 3-State AI Reviewer");
+      expect(enSettingsHtml).toContain("Account Data &amp; Privacy Rights");
 
       // 6. Verify dashboard.js supports clipboard API + execCommand fallback + Copied / 已复制 feedback
       const dashJsRes = await exports.default.fetch(`${TEST_ORIGIN}/assets/dashboard.js`);

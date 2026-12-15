@@ -2,10 +2,13 @@ import type { Locale } from "./i18n";
 import {
   DEFAULT_REVIEWER_MODEL,
   type MachineInfo,
+  type PendingApprovalPublic,
+  type ReviewedToolName,
+  type SessionAllowRulePublic,
   type UserSettingsPublic,
 } from "./protocol";
 
-export type DashboardTab = "devices" | "guide" | "settings";
+export type DashboardTab = "devices" | "approvals" | "guide" | "settings";
 
 export const GOOGLE_SITE_VERIFICATION_TOKEN =
   "ZKQyHAkrF_0ZcPeu7XbfVpUAxxFo9QcTbVHdE-lSDxA";
@@ -248,15 +251,15 @@ export const DASHBOARD_SCRIPT = `(() => {
   }
 
   async function saveSettings(btn) {
-    const modeEl = document.getElementById('setting-approval-mode');
     const enabledEl = document.getElementById('setting-reviewer-enabled');
+    const errorPolicyEl = document.getElementById('setting-reviewer-error-policy');
     const keyEl = document.getElementById('setting-api-key');
     const modelEl = document.getElementById('setting-reviewer-model');
     const rulesEl = document.getElementById('setting-custom-rules');
 
     const payload = {
-      approval_mode: modeEl instanceof HTMLSelectElement ? modeEl.value : 'strict',
       reviewer_enabled: enabledEl instanceof HTMLInputElement ? enabledEl.checked : false,
+      reviewer_error_policy: errorPolicyEl instanceof HTMLSelectElement ? errorPolicyEl.value : 'ask',
       reviewer_model: modelEl instanceof HTMLInputElement ? (modelEl.value.trim() || '${DEFAULT_REVIEWER_MODEL}') : '${DEFAULT_REVIEWER_MODEL}',
       reviewer_custom_rules: rulesEl instanceof HTMLTextAreaElement ? rulesEl.value : ''
     };
@@ -288,8 +291,8 @@ export const DASHBOARD_SCRIPT = `(() => {
       showSettingsStatus(
         'ok',
         t(
-          'Settings saved. If you changed approval mode, reconnect or refresh Tether in Gemini.',
-          '设置已保存。如修改了审批模式，请在 Gemini 中刷新或重新连接 Tether。'
+          'Security guardrail & AI reviewer settings saved.',
+          '安全护栏与 AI 审查器设置已保存。'
         )
       );
     } catch {
@@ -378,6 +381,67 @@ export const DASHBOARD_SCRIPT = `(() => {
     }
   }
 
+  async function revokeSessionRule(ruleId) {
+    const res = await fetch('/api/session-rules/' + encodeURIComponent(ruleId), {
+      method: 'DELETE',
+      headers: { 'X-CSRF-Token': getCsrfToken() }
+    });
+    if (res.ok) location.reload();
+    else alert(t('Failed to revoke session rule', '撤销会话放行规则失败'));
+  }
+
+  async function clearSessionRules() {
+    if (!confirm(t('Clear all temporary session allow rules?', '确认清除所有临时会话放行规则？'))) return;
+    const res = await fetch('/api/session-rules', {
+      method: 'DELETE',
+      headers: { 'X-CSRF-Token': getCsrfToken() }
+    });
+    if (res.ok) location.reload();
+    else alert(t('Failed to clear session rules', '清除会话放行规则失败'));
+  }
+
+  async function deleteAccount(btn) {
+    if (
+      !confirm(
+        t(
+          'Permanently delete your Tether account, all linked devices, encrypted API keys, and OAuth grants? This cannot be undone.',
+          '确认永久删除你的 Tether 账户、全部已绑定设备、加密保存的 API Key 及 OAuth 授权？此操作不可撤销。'
+        )
+      )
+    ) return;
+
+    const typed = prompt(
+      t(
+        'Type DELETE in uppercase to confirm permanent account deletion:',
+        '请输入大写 DELETE 以确认永久删除账户：'
+      ),
+      ''
+    );
+    if (typed !== 'DELETE') {
+      alert(t('Account deletion cancelled.', '已取消删除账户。'));
+      return;
+    }
+
+    if (btn instanceof HTMLButtonElement) btn.disabled = true;
+    try {
+      const res = await fetch('/api/account', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken() },
+        body: JSON.stringify({ confirm: 'DELETE' })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(data.message || data.error || t('Failed to delete account', '删除账户失败'));
+        return;
+      }
+      window.location.assign('/');
+    } catch {
+      alert(t('Network error while deleting account', '删除账户时发生网络错误'));
+    } finally {
+      if (btn instanceof HTMLButtonElement) btn.disabled = false;
+    }
+  }
+
   document.addEventListener('click', (event) => {
     const el = event.target instanceof Element ? event.target : null;
     if (!el) return;
@@ -401,6 +465,19 @@ export const DASHBOARD_SCRIPT = `(() => {
       }
       if (action === 'test-reviewer') {
         void testReviewer(btn);
+        return;
+      }
+      if (action === 'revoke-session-rule') {
+        const ruleId = btn.getAttribute('data-rule-id') || '';
+        if (ruleId) void revokeSessionRule(ruleId);
+        return;
+      }
+      if (action === 'clear-session-rules') {
+        void clearSessionRules();
+        return;
+      }
+      if (action === 'delete-account') {
+        void deleteAccount(btn);
         return;
       }
       const id = btn.getAttribute('data-device-id') || '';
@@ -516,6 +593,61 @@ code, .mono {
 .btn-sm { padding: 6px 11px; font-size: 0.83rem; }
 .btn-block { display: block; width: 100%; margin-bottom: 10px; }
 .btn-icon { display: inline-flex; align-items: center; gap: 6px; }
+.btn-oauth {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 16px;
+  border-radius: 8px;
+  font-size: 0.94rem;
+  font-weight: 500;
+  text-decoration: none;
+  margin-bottom: 12px;
+  cursor: pointer;
+  line-height: 1.25;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.btn-google {
+  background: #131314;
+  border: 1px solid #8E918F;
+  color: #E3E3E3;
+  font-family: Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+}
+.btn-google:hover { background: #1f2022; border-color: #a8aba9; }
+.btn-github {
+  background: #1d2433;
+  border: 1px solid #3b455a;
+  color: #e6eaf2;
+}
+.btn-github:hover { background: #262f42; border-color: #515e78; }
+.gsi-icon { width: 18px; height: 18px; flex-shrink: 0; display: block; }
+.pre-box {
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  background: #0b0e15;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.badge-warn { background: rgba(245,158,11,.15); color: var(--warn); }
+.footer-disclaimer {
+  width: 100%;
+  color: var(--muted);
+  font-size: 0.78rem;
+  opacity: 0.85;
+  margin-top: 4px;
+}
 .lang-toggle { display: inline-flex; align-items: center; gap: 4px; }
 .lang-active { color: var(--text); font-weight: 600; }
 .lang-inactive { color: var(--muted); font-weight: 400; }
@@ -922,6 +1054,9 @@ function renderSiteHeader(options: {
 function renderSiteFooter(locale: Locale = "en"): string {
   const isZh = locale === "zh";
   const year = new Date().getUTCFullYear();
+  const disclaimer = isZh
+    ? "Tether 为独立开源项目，与 Google LLC 无隶属、赞助或背书关系。Google 与 Gemini 为 Google LLC 的商标。"
+    : "Tether is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Google LLC. Google and Gemini are trademarks of Google LLC.";
   return `<footer class="footer">
     <span>&copy; ${year} Tether &middot; ${isZh ? "联系邮箱：" : "Contact: "}<a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a></span>
     <div class="row">
@@ -929,6 +1064,7 @@ function renderSiteFooter(locale: Locale = "en"): string {
       <a href="/privacy">${isZh ? "隐私政策" : "Privacy Policy"}</a>
       <a href="/terms">${isZh ? "用户协议" : "Terms of Service"}</a>
     </div>
+    <div class="footer-disclaimer">${disclaimer}</div>
   </footer>`;
 }
 
@@ -1002,9 +1138,9 @@ export function renderLandingPage(
             </p>
           </div>
           <div>
-            <h3>审批模式与 AI 自动审查</h3>
+            <h3>三态 AI 审查与带外人工审批</h3>
             <p style="margin-bottom:0;">
-              支持 <code>strict</code>、<code>balanced</code> 与 <code>auto</code> 三种 MCP 审批模式，并可选开启自带密钥（BYOK）的失败关闭式 Gemini AI 自动审查。
+              所有写操作与命令工具均诚实标注破坏性注解，并可选启用自带密钥（BYOK）的 Gemini API 三态安全护栏（<code>allow</code> / <code>ask</code> / <code>deny</code>）及网页端人工审批兜底。
             </p>
           </div>
         </div>
@@ -1067,9 +1203,9 @@ export function renderLandingPage(
             </p>
           </div>
           <div>
-            <h3>Approval Modes &amp; AI Reviewer</h3>
+            <h3>3-State AI Reviewer &amp; Web Approvals</h3>
             <p style="margin-bottom:0;">
-              Choose <code>strict</code>, <code>balanced</code>, or <code>auto</code> MCP tool approval modes, and optionally enable a fail-closed BYOK Gemini AI auto-reviewer for mutating calls.
+              All mutating and shell tools always declare honest destructive annotations, reinforced by an optional BYOK Gemini API 3-state security guardrail (<code>allow</code> / <code>ask</code> / <code>deny</code>) with out-of-band Web approval.
             </p>
           </div>
         </div>
@@ -1111,36 +1247,44 @@ export function renderPrivacyPage(
         <h1>隐私政策</h1>
         <p class="muted">生效日期：2026 年 12 月 15 日 &middot; 服务：Tether（<code>${origin}</code>）</p>
         <p>
-          Tether 遵循严格的数据最小化与零内容持久化原则。本隐私政策说明 Tether 收集哪些有限信息、如何使用和保护这些信息，以及你如何随时删除数据。
+          Tether 遵循严格的数据最小化与零内容持久化原则。本隐私政策说明 Tether 收集哪些有限信息、如何使用和保护这些信息、何时向第三方转发数据，以及你如何随时导出或删除全部数据。
         </p>
 
-        <h2>1. 我们收集的信息</h2>
+        <h2>1. 我们收集与保存的信息</h2>
         <ul>
           <li>
             <strong>账户身份信息（OAuth 登录）：</strong>当你使用 Google 或 GitHub 登录时，Tether 仅请求最基础的身份权限（Google：<code>openid</code>、<code>email</code>、<code>profile</code>；GitHub：<code>read:user</code>、<code>user:email</code>），用于识别账户、在控制台显示姓名/邮箱，并隔离你的专属网关空间。
           </li>
           <li>
-            <strong>已绑定设备元数据：</strong>针对你通过 <code>tether login</code> 绑定的每台设备，Tether 仅保存自定义设备名、随机生成的设备 ID、设备令牌的 SHA-256 哈希（绝不保存明文设备令牌）、操作系统/架构、代理版本与最近在线时间。
+            <strong>已绑定设备元数据：</strong>针对你通过 <code>tether login</code> 绑定的每台设备，Tether 仅保存自定义设备名、随机生成的设备 ID、设备令牌的 SHA-256 哈希（绝不保存明文设备令牌）、操作系统/架构、代理版本、你通过 <code>--dir</code> 指定的工作目录路径（<code>root_dir</code>，保存在个人隔离的 Durable Object SQLite 中以供控制台展示与路由）与最近在线时间。
           </li>
           <li>
-            <strong>不持久化工具调用日志：</strong>网关不在数据库或持久化存储中保存任何工具调用历史或审计日志，仅在运行时向服务端日志输出不含参数与内容负载的瞬态元数据，用于基础故障排查。
+            <strong>不持久化工具调用历史日志：</strong>网关不在数据库或持久化存储中保存工具调用历史或审计日志，仅在运行时向服务端日志输出不含参数、路径与内容负载的瞬态元数据，用于基础故障排查。
           </li>
           <li>
-            <strong>可选 BYOK Gemini AI 自动审查配置：</strong>若你自愿开启 AI 自动审查并提供自己的 Google Gemini API Key，Tether 会使用 AES-256-GCM（通过 HKDF-SHA256 派生 256 位密钥，每次保存生成独立 96 位随机 IV）在你的隔离存储中静态加密保存。任何 API 或控制台页面绝不会回传明文密钥，该密钥仅用于代你向 Google Gemini API 发送工具调用安全审查请求。
+            <strong>可选 BYOK Gemini AI 自动审查配置：</strong>若你自愿开启 AI 自动审查并提供自己的 Google Gemini API Key，Tether 会使用 AES-256-GCM（通过 HKDF-SHA256 派生 256 位密钥，每次保存生成独立 96 位随机 IV 并绑定个人隔离空间 AAD）静态加密保存。任何 API、数据导出或控制台页面绝不会回传明文或密文密钥。
+          </li>
+          <li>
+            <strong>瞬态待审批摘要（仅在触发人工确认时）：</strong>当你启用三态 AI 审查且审查模型判定需要人工确认（<code>ask</code>）时，Tether 会在你的隔离存储中短暂保留该次操作的脱敏/截断摘要（最长 5 分钟 TTL）供网页端核对；一旦你点击批准/拒绝或过期，摘要内容立即物理删除。
           </li>
         </ul>
 
-        <h2>2. 零内容持久化（仅内存转发）</h2>
+        <h2>2. 零内容持久化（仅内存实时转发）</h2>
         <p>
-          Tether 仅作为你的 MCP 客户端（如 Gemini）与你本地 Tether 代理之间的已认证内存转发通道。<strong>Tether 绝不在数据库、对象存储或服务端日志中保存文件内容、文件路径、编辑差异、Shell 命令或命令的标准输出/错误输出。</strong>
+          Tether 作为你的 MCP 客户端（如 Gemini）与你本地 Tether 代理之间的已认证内存转发通道运行。<strong>除上述你配置的设备 <code>root_dir</code> 与最长 5 分钟的瞬态待审批摘要外，Tether 绝不在数据库、对象存储或服务端日志中持久化保存单次工具调用涉及的文件路径、文件内容、代码差异、Shell 命令或命令的标准输出/错误输出。</strong>
         </p>
 
-        <h2>3. 信息用途与拒绝第三方出售</h2>
+        <h2>3. 第三方服务与数据传输（Google Gemini API 与基础设施）</h2>
         <ul>
-          <li>通过 OAuth 2.1 + PKCE 验证你的身份，并强制实施严格的多租户隔离。</li>
-          <li>仅将 MCP 工具调用路由至你明确绑定并授权的本地设备。</li>
-          <li>若你主动启用，使用你提供的 API Key 调用所选 Google Gemini 模型对变更/执行类工具（<code>write</code>、<code>edit</code>、<code>bash</code>）进行安全评估。</li>
-          <li><strong>绝不出售或用于广告：</strong>Tether 绝不向第三方出售、出租或共享你的个人信息用于广告、营销或数据交易。</li>
+          <li>
+            <strong>Google Gemini API（仅在你主动启用 BYOK AI 自动审查时）：</strong>当你开启 BYOK 审查器后，变更/执行类工具调用（<code>write</code>、<code>edit</code>、<code>bash</code>、<code>bash_cancel</code>）的完整参数（最高 64 KiB，包含待写入文件内容、编辑差异或 Shell 命令）会通过 HTTPS 直接发送至 Google Gemini API（<code>generativelanguage.googleapis.com</code>）进行安全裁决，并受 <a href="https://ai.google.dev/gemini-api/terms" rel="noopener noreferrer" target="_blank">Google Gemini API Additional Terms</a> 约束。<strong>请注意：若你使用免费层（Unpaid Services）API Key，Google 条款允许将提交数据用于模型训练及人工审阅，请勿在包含敏感或机密代码的仓库中使用免费层 Key；强烈建议使用付费层（Paid Services）Key。</strong>
+          </li>
+          <li>
+            <strong>基础设施处理者：</strong>公网托管服务运行在 Cloudflare Workers、Cloudflare D1、Workers KV 与 Durable Objects 基础设施上。
+          </li>
+          <li>
+            <strong>绝不出售或用于广告：</strong>Tether 绝不向第三方出售、出租或共享你的个人信息用于广告、营销或数据交易。
+          </li>
         </ul>
 
         <h2>4. Google API Services 用户数据政策（Limited Use）</h2>
@@ -1149,11 +1293,12 @@ export function renderPrivacyPage(
           <a href="https://developers.google.com/terms/api-services-user-data-policy" rel="noopener noreferrer" target="_blank">Google API Services User Data Policy</a>，包括其中的 Limited Use（有限使用）要求。Google 用户数据仅用于认证你的 Tether 账户并运行你主动发起的 MCP 网关会话。
         </p>
 
-        <h2>5. 数据保留、安全与删除</h2>
+        <h2>5. 数据保留、自助导出与彻底删除</h2>
         <ul>
           <li>浏览器、MCP 客户端、本地代理与 Tether 网关之间的全部流量均通过 HTTPS/WSS 加密传输。</li>
-          <li>你可随时在控制台撤销任意已绑定设备（立即断开活跃 WebSocket 连接），或随时清除已加密保存的 BYOK Gemini API Key。</li>
-          <li>如需申请彻底删除 Tether 账户及全部关联元数据，请发送邮件至 <a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a>。</li>
+          <li><strong>自助导出数据：</strong>你可随时在 <a href="/dashboard/settings">控制台 → 个人配置</a> 一键下载你的账户元数据、已绑定设备列表与脱敏配置（JSON 格式，不含任何密钥或令牌哈希）。</li>
+          <li><strong>自助删除账户：</strong>你可随时在 <a href="/dashboard/settings">控制台 → 个人配置</a> 一键永久删除你的 Tether 账户；删除将立即断开全部活跃设备连接、吊销所有 OAuth 授权，并原子清除 D1 与 Durable Object 中的全部云端数据。</li>
+          <li>临时设备授权码（<code>device_codes</code>）10 分钟自动过期；瞬态待审批单最长 5 分钟自动清理；临时会话放行规则最长 30 分钟自动过期。如需人工协助，也可发送邮件至 <a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a>。</li>
         </ul>
 
         <h2>6. 联系方式</h2>
@@ -1172,10 +1317,11 @@ export function renderPrivacyPage(
         <p class="muted">Effective Date: December 15, 2026 &middot; Service: Tether (<code>${origin}</code>)</p>
         <p>
           Tether is designed around strict data minimization and zero content persistence. This Privacy Policy explains
-          what limited information Tether collects, how it is used, how it is protected, and how you can delete it.
+          what limited information Tether collects, how it is used and protected, when data is transmitted to third-party
+          services, and how you can export or permanently delete all of your data at any time.
         </p>
 
-        <h2>1. Information We Collect</h2>
+        <h2>1. Information We Collect &amp; Store</h2>
         <ul>
           <li>
             <strong>Account Identity (OAuth Sign-In):</strong> When you sign in with Google or GitHub, Tether requests only
@@ -1186,33 +1332,56 @@ export function renderPrivacyPage(
           <li>
             <strong>Linked Device Metadata:</strong> For each machine you link via <code>tether login</code>, Tether stores
             your chosen machine name, a randomly generated device ID, a SHA-256 hash of the device token (never the plaintext
-            device token), OS/architecture, agent version, and last-seen timestamps.
+            device token), OS/architecture, agent version, your configured agent root directory path (<code>root_dir</code>,
+            stored in your isolated Durable Object SQLite for Console display and routing), and last-seen timestamps.
           </li>
           <li>
-            <strong>No Persisted Tool Invocation Logs:</strong> The gateway does not persist any tool invocation history or audit logs in databases or durable storage. Only transient metadata-only runtime diagnostics (excluding all arguments, paths, and payloads) are emitted for troubleshooting.
+            <strong>No Persisted Tool Invocation History:</strong> The gateway does not persist tool invocation history or
+            audit logs in databases or durable storage. Only transient metadata-only runtime diagnostics (excluding all tool
+            arguments, paths, and payloads) are emitted for troubleshooting.
           </li>
           <li>
             <strong>Optional BYOK Gemini AI Auto-Reviewer Settings:</strong> If you voluntarily enable the AI Auto-Reviewer and
             provide your own Google Gemini API key, Tether encrypts your API key at rest using AES-256-GCM (with a 256-bit key
-            derived via HKDF-SHA256 and a random 96-bit IV per save) inside your isolated per-user storage. The plaintext key is
-            never returned by any API or rendered in the console UI, and is used solely to send tool-call safety review requests
-            to the Google Gemini API on your behalf.
+            derived via HKDF-SHA256, a random 96-bit IV per save, and per-user AAD binding) inside your isolated storage. Neither
+            plaintext nor encrypted keys are ever returned by any API, data export, or console UI.
+          </li>
+          <li>
+            <strong>Ephemeral Pending Approval Summaries (Only on Human Escalation):</strong> When the 3-state AI reviewer
+            escalates an uncertain tool call (<code>ask</code>) to out-of-band Web approval, Tether holds a truncated approval
+            summary temporarily (up to 5 minutes TTL) inside your isolated Durable Object so you can review it; it is purged
+            immediately upon approval, denial, or expiration.
           </li>
         </ul>
 
         <h2>2. Zero Content Persistence (In-Memory Relay Only)</h2>
         <p>
-          Tether operates strictly as an authenticated in-memory relay between your MCP client (such as Gemini) and your own
-          local Tether agent. <strong>Tether never stores file contents, file paths, edit diffs, shell commands, or command
-          stdout/stderr outputs</strong> in databases, object storage, or server logs.
+          Tether operates as an authenticated in-memory relay between your MCP client (such as Gemini) and your own local
+          Tether agent. <strong>Except for your configured device <code>root_dir</code> metadata and ephemeral 5-minute Web
+          approval summaries purged upon decision/expiry, Tether never persists per-call file paths, file contents, edit diffs,
+          shell commands, or command stdout/stderr outputs</strong> in databases, object storage, or server logs.
         </p>
 
-        <h2>3. How We Use Information &amp; No Third-Party Sale</h2>
+        <h2>3. Third-Party Data Transfers (Google Gemini API &amp; Infrastructure)</h2>
         <ul>
-          <li>Authenticate you via OAuth 2.1 + PKCE and enforce strict multi-tenant isolation between users.</li>
-          <li>Route MCP tool calls exclusively to the local machines you explicitly linked and authorized.</li>
-          <li>If enabled by you, evaluate mutating/execution tool calls (<code>write</code>, <code>edit</code>, <code>bash</code>) via your chosen Google Gemini model using your own API key.</li>
-          <li><strong>No Sale or Advertising Use:</strong> Tether never sells, rents, or shares your personal information with third parties for advertising, marketing, or data brokerage.</li>
+          <li>
+            <strong>Google Gemini API (Only When You Enable BYOK AI Auto-Reviewer):</strong> When enabled, full tool-call
+            arguments for mutating/execution calls (<code>write</code>, <code>edit</code>, <code>bash</code>, <code>bash_cancel</code>;
+            up to 64 KiB, including file contents, edit diffs, or shell commands) are transmitted over HTTPS to Google&rsquo;s
+            Gemini API (<code>generativelanguage.googleapis.com</code>) using your own API key and are governed by the
+            <a href="https://ai.google.dev/gemini-api/terms" rel="noopener noreferrer" target="_blank">Google Gemini API Additional Terms</a>.
+            <strong>Important: Under Google&rsquo;s Unpaid Services (free-tier) terms, submitted data may be used by Google to improve
+            products/train models and read by human reviewers. Never submit sensitive or confidential code with a free-tier key;
+            Paid Services keys are strongly recommended.</strong>
+          </li>
+          <li>
+            <strong>Infrastructure Processor:</strong> The hosted gateway operates on Cloudflare Workers, D1, Workers KV, and
+            Durable Objects infrastructure.
+          </li>
+          <li>
+            <strong>No Sale or Advertising Use:</strong> Tether never sells, rents, or shares your personal information with third
+            parties for advertising, marketing, or data brokerage.
+          </li>
         </ul>
 
         <h2>4. Google API Services User Data Policy (Limited Use)</h2>
@@ -1223,11 +1392,12 @@ export function renderPrivacyPage(
           operate your user-requested MCP gateway session.
         </p>
 
-        <h2>5. Data Retention, Security &amp; Deletion</h2>
+        <h2>5. Data Retention, Self-Service Export &amp; Account Deletion</h2>
         <ul>
           <li>All traffic between your browser, MCP client, local agent, and the Tether gateway is encrypted in transit over HTTPS/WSS.</li>
-          <li>You may revoke any linked machine at any time from the Console (immediately terminating active WebSocket connections), or clear your encrypted BYOK Gemini API key at any time.</li>
-          <li>To request complete deletion of your Tether account and all associated metadata, contact <a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a>.</li>
+          <li><strong>Self-Service Data Export:</strong> You can download your account profile, linked device metadata, and redacted settings as JSON at any time from <a href="/dashboard/settings">Console &rarr; Settings</a> (secrets and token hashes are never included).</li>
+          <li><strong>Self-Service Account Deletion:</strong> You can permanently delete your Tether account at any time from <a href="/dashboard/settings">Console &rarr; Settings</a>. Deletion immediately disconnects all active agent WebSockets, revokes all OAuth 2.1 grants, and atomically purges all records in D1 and your Durable Object.</li>
+          <li>Device login codes expire in 10 minutes; ephemeral pending approvals expire in 5 minutes; temporary session allow rules expire in 30 minutes. For assistance, email <a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a>.</li>
         </ul>
 
         <h2>6. Contact</h2>
@@ -1264,30 +1434,40 @@ export function renderTermsPage(
         <h1>用户协议</h1>
         <p class="muted">生效日期：2026 年 12 月 15 日 &middot; 服务：Tether（<code>${origin}</code>）</p>
 
-        <h2>1. 服务说明</h2>
+        <h2>1. 服务说明与独立声明</h2>
         <p>
-          Tether 提供经身份认证的 Model Context Protocol（MCP）转发服务，用于将兼容的 AI 客户端（如 Gemini）连接至你在自有设备上自愿安装和运行的本地 CLI 代理。
+          Tether 提供经身份认证的 Model Context Protocol（MCP）转发服务，可与 Gemini Custom Apps（MCP）及其他兼容 MCP 的客户端协同工作，连接你在自有设备上自愿安装和运行的本地 CLI 代理。
+        </p>
+        <p>
+          <strong>非关联声明：</strong>Tether 为独立开源项目，与 Google LLC 无隶属、赞助或背书关系。Google 与 Gemini 为 Google LLC 的商标。
         </p>
 
-        <h2>2. 本地执行责任</h2>
+        <h2>2. 使用资格（年龄与地域）</h2>
         <ul>
-          <li>你需自行决定通过 <code>--dir</code> 向 Tether 暴露哪个本地工作目录，并对在自有设备上执行的所有文件编辑与 Shell 命令承担审查责任。</li>
-          <li>非严格审批模式及自带密钥（BYOK）的 AI 自动审查等可选功能仅作为辅助安全防护手段，不保证能识别所有非预期或破坏性操作。你对本地设备上执行的全部操作承担完全责任。</li>
+          <li>本服务仅面向年满 <strong>18 周岁</strong>且具备完全民事行为能力的开发者用于软件开发与专业用途。</li>
+          <li>若你启用自带密钥（BYOK）的 Gemini API 审查功能，你必须位于 <a href="https://aistudio.google.com/docs/available-regions" rel="noopener noreferrer" target="_blank">Google Gemini API 官方支持地区</a> 并遵守当地适用法律。</li>
         </ul>
 
-        <h2>3. 合规使用</h2>
+        <h2>3. 本地执行责任与 BYOK Gemini API 条款</h2>
+        <ul>
+          <li>你需自行决定通过 <code>--dir</code> 向 Tether 暴露哪个本地工作目录，并对在自有设备上执行的所有文件编辑与 Shell 命令承担审查与全部责任。</li>
+          <li>Tether 始终对写操作与命令工具（<code>write</code>、<code>edit</code>、<code>bash</code>、<code>bash_cancel</code>）诚实申报 <code>destructiveHint: true</code>。自带密钥（BYOK）的 AI 三态审查与网页端人工审批仅作为纵深防御护栏，不保证能识别所有非预期或破坏性操作。</li>
+          <li>启用 BYOK 审查时，你确认自己是所填 Gemini API Key 的合法持有人，并遵守 <a href="https://ai.google.dev/gemini-api/terms" rel="noopener noreferrer" target="_blank">Google Gemini API Additional Terms</a>：<strong>① 免费层（Unpaid Services）提交的数据可能被 Google 用于模型训练与人工审阅，严禁向免费层提交敏感或机密代码，强烈建议使用付费层（Paid Services）Key；② 位于欧洲经济区（EEA）、瑞士或英国的用户依法仅可使用付费层（Paid Services）。</strong></li>
+        </ul>
+
+        <h2>4. 合规使用</h2>
         <p>
-          你同意仅在自己拥有或获得明确授权的设备与代码库上使用 Tether，并遵守适用法律法规及第三方 API 条款（包括使用 BYOK 审查时的 Google Gemini API 条款）。不得尝试干扰、滥用或绕过网关的身份认证与多租户隔离机制。
+          你同意仅在自己拥有或获得明确授权的设备与代码库上使用 Tether，不得尝试干扰、滥用或绕过网关的身份认证、多租户隔离或客户端确认安全防护机制。
         </p>
 
-        <h2>4. 免责声明与责任限制</h2>
+        <h2>5. 免责声明与责任限制</h2>
         <p>
           Tether 按“现状”与“可用性”提供，不作任何明示或默示担保。在法律允许的最大范围内，Tether 运营方不对因在你本地设备上执行工具调用所导致的任何数据丢失、系统损坏或间接损失承担责任。
         </p>
 
-        <h2>5. 终止使用与联系方式</h2>
+        <h2>6. 终止使用与联系方式</h2>
         <p style="margin-bottom:0;">
-          你可随时在控制台撤销已绑定设备并卸载本地代理以停止使用 Tether。如需技术支持、滥用举报或申请删除账户，请联系
+          你可随时在控制台 <a href="/dashboard/settings">个人配置</a> 中导出数据、撤销设备或一键永久删除账户并卸载本地代理。如需技术支持或滥用举报，请联系
           <a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a>。
         </p>
       </div>
@@ -1301,37 +1481,47 @@ export function renderTermsPage(
         <h1>Terms of Service</h1>
         <p class="muted">Effective Date: December 15, 2026 &middot; Service: Tether (<code>${origin}</code>)</p>
 
-        <h2>1. Service Description</h2>
+        <h2>1. Service Description &amp; Independent Status</h2>
         <p>
-          Tether provides an authenticated Model Context Protocol (MCP) relay that connects compatible AI clients (such as
-          Gemini) to a local CLI agent that you voluntarily install and operate on your own computer.
+          Tether provides an authenticated Model Context Protocol (MCP) relay that works with Gemini Custom Apps (MCP) and
+          other MCP-compatible clients to connect to a local CLI agent that you voluntarily install and operate on your own computer.
+        </p>
+        <p>
+          <strong>Non-Affiliation Notice:</strong> Tether is an independent open-source project and is not affiliated with,
+          sponsored by, or endorsed by Google LLC. Google and Gemini are trademarks of Google LLC.
         </p>
 
-        <h2>2. Local Execution Responsibility</h2>
+        <h2>2. Eligibility (Age &amp; Supported Regions)</h2>
         <ul>
-          <li>You are solely responsible for choosing which local workspace directory (<code>--dir</code>) you expose to Tether and for reviewing all file edits and shell commands executed on your machines.</li>
-          <li>Optional features such as non-strict approval modes or the BYOK AI Auto-Reviewer are convenience safeguards only and do not guarantee detection of all unintended or destructive actions. You assume full responsibility for actions executed on your devices.</li>
+          <li>Tether is intended solely for developers aged <strong>18 or older</strong> for software development and professional use.</li>
+          <li>If you enable the BYOK Gemini API Auto-Reviewer, you must be located within an <a href="https://aistudio.google.com/docs/available-regions" rel="noopener noreferrer" target="_blank">officially supported Gemini API region</a> and comply with all applicable laws.</li>
         </ul>
 
-        <h2>3. Acceptable Use</h2>
+        <h2>3. Local Execution Responsibility &amp; BYOK Gemini API Terms</h2>
+        <ul>
+          <li>You are solely responsible for choosing which local workspace directory (<code>--dir</code>) you expose to Tether and for reviewing all file edits and shell commands executed on your machines.</li>
+          <li>Tether always declares honest MCP annotations (<code>destructiveHint: true</code>) for mutating and execution tools (<code>write</code>, <code>edit</code>, <code>bash</code>, <code>bash_cancel</code>). The optional BYOK 3-state AI Auto-Reviewer and Web approval page are defense-in-depth safeguards only and do not guarantee detection of all unintended or destructive actions.</li>
+          <li>When enabling BYOK review, you confirm you are the authorized holder of your Gemini API key and agree to the <a href="https://ai.google.dev/gemini-api/terms" rel="noopener noreferrer" target="_blank">Google Gemini API Additional Terms</a>: <strong>(1) Data sent under Unpaid Services (free tier) may be used by Google for model training and human review—never submit sensitive or confidential code on the free tier, and strongly prefer a Paid Services key; (2) Users in the EEA, Switzerland, or the United Kingdom may use Paid Services only.</strong></li>
+        </ul>
+
+        <h2>4. Acceptable Use</h2>
         <p>
-          You agree to use Tether only on machines and repositories you own or are explicitly authorized to access, and in
-          compliance with applicable laws and third-party API terms (including Google Gemini API terms when using BYOK review).
-          Do not attempt to disrupt, abuse, or bypass authentication or tenant isolation on the gateway.
+          You agree to use Tether only on machines and repositories you own or are explicitly authorized to access. Do not
+          attempt to disrupt, abuse, or bypass authentication, tenant isolation, or client confirmation safeguards.
         </p>
 
-        <h2>4. Disclaimer &amp; Limitation of Liability</h2>
+        <h2>5. Disclaimer &amp; Limitation of Liability</h2>
         <p>
           Tether is provided &ldquo;as is&rdquo; and &ldquo;as available&rdquo; without warranties of any kind. To the maximum
           extent permitted by law, the operators of Tether are not liable for any data loss, local system damage, or indirect
           damages arising from tool calls executed on your machines.
         </p>
 
-        <h2>5. Termination &amp; Contact</h2>
+        <h2>6. Termination &amp; Contact</h2>
         <p style="margin-bottom:0;">
-          You may stop using Tether at any time by revoking your linked machines in the Console and uninstalling the local
-          agent. For support, abuse reports, or account deletion inquiries, contact
-          <a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a>.
+          You may export your metadata, revoke linked machines, or permanently delete your account at any time from
+          <a href="/dashboard/settings">Console &rarr; Settings</a> and uninstall the local agent. For support or abuse reports,
+          contact <a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a>.
         </p>
       </div>
 
@@ -1365,6 +1555,8 @@ export function renderErrorPage(
   );
 }
 
+const GOOGLE_G_ICON_SVG = `<svg class="gsi-icon" width="18" height="18" viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>`;
+
 export function renderSignInPage(
   options: {
     heading?: string;
@@ -1388,12 +1580,12 @@ export function renderSignInPage(
   const buttons: string[] = [];
   if (options.googleEnabled) {
     buttons.push(
-      `<a class="btn btn-primary btn-block" href="/auth/google${escapeHtml(qs)}">${isZh ? "使用 Google 登录" : "Continue with Google"}</a>`,
+      `<a class="btn-oauth btn-google" href="/auth/google${escapeHtml(qs)}">${GOOGLE_G_ICON_SVG}<span>${isZh ? "使用 Google 登录" : "Continue with Google"}</span></a>`,
     );
   }
   if (options.githubEnabled) {
     buttons.push(
-      `<a class="btn btn-block" href="/auth/github${escapeHtml(qs)}">${isZh ? "使用 GitHub 登录" : "Continue with GitHub"}</a>`,
+      `<a class="btn-oauth btn-github" href="/auth/github${escapeHtml(qs)}">${GITHUB_ICON_SVG}<span>${isZh ? "使用 GitHub 登录" : "Continue with GitHub"}</span></a>`,
     );
   }
   if (!options.googleEnabled && !options.githubEnabled && !options.devMode) {
@@ -1669,6 +1861,178 @@ function renderCopyBox(options: {
   </div>`;
 }
 
+export function renderApprovalDetailPage(
+  options: {
+    userEmail: string;
+    approval: PendingApprovalPublic;
+    csrfToken: string;
+  } & PageLocaleOptions,
+): string {
+  const locale = options.locale ?? "en";
+  const isZh = locale === "zh";
+  const a = options.approval;
+  const header = renderSiteHeader({
+    locale,
+    toggleHref: options.toggleHref,
+    brandTitle: isZh ? "Tether 人工审批" : "Tether Approval",
+    brandSubtitle: options.userEmail,
+    extraActionsHtml: `<a class="btn btn-sm" href="/approvals">${isZh ? "待审批列表" : "All Approvals"}</a>
+      <a class="btn btn-sm" href="/dashboard">${isZh ? "控制台" : "Console"}</a>`,
+  });
+
+  const riskBadgeClass =
+    a.ai_risk === "high" ? "badge-err" : a.ai_risk === "medium" ? "badge-warn" : "badge-accent";
+  const riskLabel = isZh ? `风险：${a.ai_risk}` : `Risk: ${a.ai_risk}`;
+
+  const detailRows: string[] = [];
+  if (a.summary.path) {
+    detailRows.push(
+      `<tr><th>${isZh ? "目标路径" : "Target Path"}</th><td><code>${escapeHtml(a.summary.path)}</code></td></tr>`,
+    );
+  }
+  if (a.summary.cwd) {
+    detailRows.push(
+      `<tr><th>${isZh ? "工作目录" : "Working Dir"}</th><td><code>${escapeHtml(a.summary.cwd)}</code></td></tr>`,
+    );
+  }
+  if (a.summary.job_id) {
+    detailRows.push(
+      `<tr><th>${isZh ? "任务 ID" : "Job ID"}</th><td><code>${escapeHtml(a.summary.job_id)}</code></td></tr>`,
+    );
+  }
+  if (a.summary.reason) {
+    detailRows.push(
+      `<tr><th>${isZh ? "调用理由" : "Model Reason"}</th><td>${escapeHtml(a.summary.reason)}</td></tr>`,
+    );
+  }
+
+  const commandOrPreview = a.summary.command
+    ? `<label>${isZh ? "待执行命令" : "Shell Command"}</label><pre class="pre-box">${escapeHtml(a.summary.command)}</pre>`
+    : a.summary.preview
+      ? `<label>${isZh ? "内容 / 变更预览" : "Content / Edit Preview"}</label><pre class="pre-box">${escapeHtml(a.summary.preview)}</pre>`
+      : "";
+
+  const isPending = a.status === "pending";
+  const allowSimilarCheckbox =
+    isPending && a.scope_key
+      ? `<label class="checkbox-row" for="allow-similar-checkbox">
+          <input id="allow-similar-checkbox" type="checkbox" name="allow_similar" value="1" />
+          <span><strong>${isZh ? "本会话内放行同类操作（30 分钟）" : "Allow similar operations in this session (30 min)"}</strong> — ${
+            isZh
+              ? `匹配范围：<code>${escapeHtml(a.scope_label)}</code>（仅对 AI 判为 <code>ask</code> 的调用免重复跳转，高危 <code>deny</code> 仍会被拦截；可随时在控制台撤销）。`
+              : `Scope: <code>${escapeHtml(a.scope_label)}</code> (skips Web prompts for AI <code>ask</code> verdicts only; high-risk <code>deny</code> blocks remain enforced; revocable anytime in Console).`
+          }</span>
+        </label>`
+      : "";
+
+  const actionArea = isPending
+    ? `<form method="POST" action="/approvals/${encodeURIComponent(a.approval_id)}">
+        <input type="hidden" name="csrf_token" value="${escapeHtml(options.csrfToken)}" />
+        ${allowSimilarCheckbox}
+        <div class="row">
+          <button class="btn btn-primary" type="submit" name="decision" value="approve">${isZh ? "批准执行" : "Approve Action"}</button>
+          <button class="btn btn-danger" type="submit" name="decision" value="deny">${isZh ? "拒绝" : "Deny"}</button>
+        </div>
+      </form>`
+    : `<div class="alert ${a.status === "approved" ? "alert-ok" : "alert-warn"}">${
+        a.status === "approved"
+          ? isZh
+            ? "该审批单已批准，请返回 Gemini 继续执行（一次有效，执行后自动作废）。"
+            : "This action has already been approved. Return to Gemini to continue (single-use)."
+          : isZh
+            ? "该审批单已被拒绝。"
+            : "This action has been denied."
+      }</div>`;
+
+  return layout(
+    isZh ? "确认待执行操作" : "Review Pending Action",
+    `<div class="container">
+      ${header}
+      <div class="card">
+        <div class="between" style="margin-bottom: 12px;">
+          <h1 style="margin-bottom: 0;">${isZh ? "AI 审查存疑 — 请人工确认" : "Human Confirmation Required"}</h1>
+          <span class="badge ${riskBadgeClass}">${escapeHtml(riskLabel)}</span>
+        </div>
+        <div class="alert alert-warn">
+          <strong>${isZh ? "AI 审查说明：" : "AI Reviewer Note: "}</strong>${escapeHtml(a.ai_reason)}
+        </div>
+        <table style="margin-bottom: 16px;">
+          <tr><th>${isZh ? "目标设备" : "Target Machine"}</th><td><strong>${escapeHtml(a.machine_name)}</strong></td></tr>
+          <tr><th>${isZh ? "工具" : "Tool"}</th><td><code>${escapeHtml(a.tool)}</code></td></tr>
+          ${detailRows.join("\n")}
+          <tr><th>${isZh ? "过期时间 (UTC)" : "Expires (UTC)"}</th><td><span class="muted">${escapeHtml(a.expires_at)}</span></td></tr>
+        </table>
+        ${commandOrPreview}
+        ${actionArea}
+      </div>
+      ${renderSiteFooter(locale)}
+    </div>`,
+    { locale },
+  );
+}
+
+export function renderApprovalResultPage(
+  options: {
+    decision: "approve" | "deny";
+    mode: "sync_resumed" | "async_ready";
+    tool: ReviewedToolName;
+    machineName: string;
+    sessionRuleCreated: boolean;
+  } & PageLocaleOptions,
+): string {
+  const locale = options.locale ?? "en";
+  const isZh = locale === "zh";
+  const approved = options.decision === "approve";
+  const header = renderSiteHeader({
+    locale,
+    toggleHref: options.toggleHref,
+    brandTitle: isZh ? "Tether 人工审批" : "Tether Approval",
+    extraActionsHtml: `<a class="btn btn-sm" href="/approvals">${isZh ? "待审批列表" : "Approvals"}</a>
+      <a class="btn btn-sm" href="/dashboard">${isZh ? "控制台" : "Console"}</a>`,
+  });
+
+  let alertText: string;
+  if (approved && options.mode === "sync_resumed") {
+    alertText = isZh
+      ? `已批准 <code>${escapeHtml(options.tool)}</code>（设备 <strong>${escapeHtml(options.machineName)}</strong>），原请求已立即恢复执行，可切回 Gemini 查看结果。`
+      : `Approved <code>${escapeHtml(options.tool)}</code> on <strong>${escapeHtml(options.machineName)}</strong>. Execution resumed immediately—return to Gemini for the result.`;
+  } else if (approved) {
+    alertText = isZh
+      ? `已批准 <code>${escapeHtml(options.tool)}</code>（设备 <strong>${escapeHtml(options.machineName)}</strong>）。请返回 Gemini 回复「已批准，请继续」，单次审批凭证将在执行后自动作废。`
+      : `Approved <code>${escapeHtml(options.tool)}</code> on <strong>${escapeHtml(options.machineName)}</strong>. Return to Gemini and ask it to retry/continue (this one-time approval is consumed automatically).`;
+  } else {
+    alertText = isZh
+      ? `已拒绝 <code>${escapeHtml(options.tool)}</code>（设备 <strong>${escapeHtml(options.machineName)}</strong>），该操作不会被执行。`
+      : `Denied <code>${escapeHtml(options.tool)}</code> on <strong>${escapeHtml(options.machineName)}</strong>. The action will not run.`;
+  }
+
+  const ruleNote = options.sessionRuleCreated
+    ? `<p class="muted">${
+        isZh
+          ? "已添加 30 分钟同类操作会话放行规则，可随时在「个人配置」或「审批」页撤销。"
+          : "A 30-minute session allow rule for similar actions was added. You can revoke it anytime in Settings or Approvals."
+      }</p>`
+    : "";
+
+  return layout(
+    approved ? (isZh ? "已批准操作" : "Action Approved") : isZh ? "已拒绝操作" : "Action Denied",
+    `<div class="container">
+      ${header}
+      <div class="narrow-wrap"><div class="card">
+        <h1>${approved ? (isZh ? "已批准" : "Action Approved") : isZh ? "已拒绝" : "Action Denied"}</h1>
+        <div class="alert ${approved ? "alert-ok" : "alert-warn"}">${alertText}</div>
+        ${ruleNote}
+        <div class="row">
+          <a class="btn btn-primary" href="/approvals">${isZh ? "返回审批页" : "Back to Approvals"}</a>
+          <a class="btn" href="/dashboard">${isZh ? "进入控制台" : "Open Console"}</a>
+        </div>
+      </div></div>
+      ${renderSiteFooter(locale)}
+    </div>`,
+    { locale },
+  );
+}
+
 function renderDashboardNav(options: {
   activeTab: DashboardTab;
   deviceCount: number;
@@ -1681,6 +2045,11 @@ function renderDashboardNav(options: {
       href: "/dashboard",
       label: isZh ? "设备管理" : "Devices",
       badge: String(options.deviceCount),
+    },
+    {
+      id: "approvals",
+      href: "/approvals",
+      label: isZh ? "人工审批" : "Approvals",
     },
     {
       id: "guide",
@@ -1706,11 +2075,14 @@ function renderDashboardNav(options: {
   </nav>`;
 }
 
-function approvalModeLabel(mode: UserSettingsPublic["approval_mode"], locale: Locale): string {
+function reviewerErrorPolicyLabel(
+  policy: UserSettingsPublic["reviewer_error_policy"],
+  locale: Locale,
+): string {
   if (locale === "zh") {
-    return mode === "strict" ? "严格 (strict)" : mode === "balanced" ? "均衡 (balanced)" : "自动 (auto)";
+    return policy === "ask" ? "转人工审批 (ask)" : "严格拒绝 (deny)";
   }
-  return mode === "strict" ? "Strict" : mode === "balanced" ? "Balanced" : "Auto";
+  return policy === "ask" ? "Escalate to Human (ask)" : "Fail-Closed (deny)";
 }
 
 function renderDashboardDevicesSection(options: {
@@ -1792,10 +2164,7 @@ function renderDashboardDevicesSection(options: {
         <span>${isZh ? "在线设备" : "Online"}: <strong>${onlineCount} / ${options.devices.length}</strong></span>
       </div>
       <a class="stat-pill" href="/dashboard/settings">
-        <span>${isZh ? "审批模式" : "Approval"}: <strong>${escapeHtml(approvalModeLabel(options.settings.approval_mode, options.locale))}</strong></span>
-      </a>
-      <a class="stat-pill" href="/dashboard/settings">
-        <span>${isZh ? "AI 自动审查" : "AI Reviewer"}: <strong>${
+        <span>${isZh ? "AI 三态审查" : "AI Reviewer"}: <strong>${
           options.settings.reviewer_enabled
             ? isZh
               ? "已开启"
@@ -1804,6 +2173,9 @@ function renderDashboardDevicesSection(options: {
               ? "未开启"
               : "Off"
         }</strong></span>
+      </a>
+      <a class="stat-pill" href="/dashboard/settings">
+        <span>${isZh ? "审查异常策略" : "Fallback Policy"}: <strong>${escapeHtml(reviewerErrorPolicyLabel(options.settings.reviewer_error_policy, options.locale))}</strong></span>
       </a>
     </div>
 
@@ -1842,6 +2214,107 @@ function renderDashboardDevicesSection(options: {
       </div>
       ${deviceTableHtml}
     </div>`;
+}
+
+function renderSessionAllowRulesCard(options: {
+  sessionRules: SessionAllowRulePublic[];
+  locale: Locale;
+}): string {
+  const isZh = options.locale === "zh";
+  const body =
+    options.sessionRules.length === 0
+      ? `<p class="muted" style="margin-bottom:0;">${
+          isZh
+            ? "当前没有活跃的本会话临时放行规则。"
+            : "No active temporary session allow rules."
+        }</p>`
+      : `<div class="table-wrap"><table>
+          <thead>
+            <tr>
+              <th>${isZh ? "设备" : "Machine"}</th>
+              <th>${isZh ? "范围" : "Scope"}</th>
+              <th>${isZh ? "过期时间 (UTC)" : "Expires (UTC)"}</th>
+              <th>${isZh ? "操作" : "Action"}</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${options.sessionRules
+              .map(
+                (r) => `<tr>
+                  <td><strong>${escapeHtml(r.machine_name)}</strong></td>
+                  <td><code>${escapeHtml(r.scope_label)}</code></td>
+                  <td><span class="muted">${escapeHtml(r.expires_at)}</span></td>
+                  <td><button type="button" class="btn btn-sm btn-danger" data-action="revoke-session-rule" data-rule-id="${escapeHtml(r.rule_id)}">${isZh ? "撤销" : "Revoke"}</button></td>
+                </tr>`,
+              )
+              .join("\n")}
+          </tbody>
+        </table></div>`;
+
+  return `<div class="card">
+      <div class="between" style="margin-bottom: 10px;">
+        <h2 style="margin-bottom: 0;">${isZh ? "本会话同类放行规则（30 分钟有效）" : "Active Session Allow Rules (30-min TTL)"}</h2>
+        ${
+          options.sessionRules.length > 0
+            ? `<button type="button" class="btn btn-sm btn-danger" data-action="clear-session-rules">${isZh ? "全部清除" : "Clear All"}</button>`
+            : ""
+        }
+      </div>
+      <p class="muted">${
+        isZh
+          ? "仅用于减少 AI 判为 <code>ask</code> 时的重复跳转；高危 <code>deny</code> 仍始终拦截。"
+          : "Reduces repeated hops only for AI <code>ask</code> escalations; high-risk <code>deny</code> verdicts are always blocked."
+      }</p>
+      ${body}
+    </div>`;
+}
+
+function renderDashboardApprovalsSection(options: {
+  pendingApprovals: PendingApprovalPublic[];
+  sessionRules: SessionAllowRulePublic[];
+  locale: Locale;
+}): string {
+  const isZh = options.locale === "zh";
+  const pendingHtml =
+    options.pendingApprovals.length === 0
+      ? `<div class="empty-state">
+          <p style="margin-bottom:0;">${
+            isZh
+              ? "当前没有待处理的人工审批单。当 BYOK Gemini AI 三态审查遇到拿不准（<code>ask</code>）的危险操作时，会在此或直达链接中展示（页面不做后台轮询，按需刷新即可）。"
+              : "No pending human approvals right now. When the 3-state BYOK Gemini reviewer returns <code>ask</code>, open the direct link or refresh this page (zero background polling)."
+          }</p>
+        </div>`
+      : `<div class="table-wrap"><table>
+          <thead>
+            <tr>
+              <th>${isZh ? "设备" : "Machine"}</th>
+              <th>${isZh ? "工具" : "Tool"}</th>
+              <th>${isZh ? "AI 风险与理由" : "AI Risk &amp; Note"}</th>
+              <th>${isZh ? "操作" : "Action"}</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${options.pendingApprovals
+              .map(
+                (a) => `<tr>
+                  <td><strong>${escapeHtml(a.machine_name)}</strong></td>
+                  <td><code>${escapeHtml(a.tool)}</code></td>
+                  <td><span class="badge ${a.ai_risk === "high" ? "badge-err" : "badge-warn"}">${escapeHtml(a.ai_risk)}</span> ${escapeHtml(a.ai_reason)}</td>
+                  <td><a class="btn btn-primary btn-sm" href="/approvals/${encodeURIComponent(a.approval_id)}">${isZh ? "去审批" : "Review"}</a></td>
+                </tr>`,
+              )
+              .join("\n")}
+          </tbody>
+        </table></div>`;
+
+  return `<div class="card">
+      <div class="between" style="margin-bottom: 12px;">
+        <h1 style="font-size: 1.35rem; margin-bottom: 0;">${isZh ? "待人工审批队列" : "Pending Human Approvals"}</h1>
+        <a class="btn btn-sm" href="/approvals">${isZh ? "刷新列表" : "Refresh"}</a>
+      </div>
+      ${pendingHtml}
+    </div>
+    ${renderSessionAllowRulesCard({ sessionRules: options.sessionRules, locale: options.locale })}`;
 }
 
 function renderDashboardGuideSection(options: {
@@ -1933,8 +2406,8 @@ function renderDashboardGuideSection(options: {
       </div>
       <p style="margin-bottom: 10px;">${
         isZh
-          ? "默认严格模式（strict）下，只读工具静默执行，变更/执行工具会触发 Gemini 原生确认卡片。你也可以在「个人配置」中切换审批模式或启用自带密钥（BYOK）的 Gemini AI 自动审查。"
-          : "In default Strict mode, read-only tools run seamlessly while mutating/execution tools prompt Gemini's native confirmation card. Customize approval modes or enable the BYOK Gemini AI Auto-Reviewer in Settings."
+          ? "Tether 始终向 MCP 客户端诚实申报工具注解：只读工具标为 <code>readOnlyHint: true</code>，全部变更与执行工具标为 <code>destructiveHint: true</code>。你可在「个人配置」中开启自带密钥（BYOK）的 Gemini API 三态自动审查（<code>allow</code> / <code>ask</code> / <code>deny</code>）作为纵深防御护栏，遇到拿不准的操作自动转至网页端人工审批。"
+          : "Tether always declares honest MCP annotations: read-only tools set <code>readOnlyHint: true</code> while all mutating/execution tools set <code>destructiveHint: true</code>. Enable the BYOK Gemini API 3-state Auto-Reviewer (<code>allow</code> / <code>ask</code> / <code>deny</code>) in Settings as a defense-in-depth guardrail with out-of-band Web approvals."
       }</p>
       <div class="grid-2">
         <div>
@@ -1944,9 +2417,9 @@ function renderDashboardGuideSection(options: {
           </div>
         </div>
         <div>
-          <span class="copy-label">${isZh ? "变更与执行工具（3 个）" : "Mutating &amp; Exec Tools (3)"}</span>
+          <span class="copy-label">${isZh ? "变更与执行工具（4 个）" : "Mutating &amp; Exec Tools (4)"}</span>
           <div class="tool-pills">
-            <code>write</code><code>edit</code><code>bash</code>
+            <code>write</code><code>edit</code><code>bash</code><code>bash_cancel</code>
           </div>
         </div>
       </div>
@@ -1957,6 +2430,7 @@ function renderDashboardSettingsSection(options: {
   userEmail: string;
   userName: string | null;
   settings: UserSettingsPublic;
+  sessionRules: SessionAllowRulePublic[];
   locale: Locale;
 }): string {
   const isZh = options.locale === "zh";
@@ -1984,51 +2458,60 @@ function renderDashboardSettingsSection(options: {
 
     <div class="card">
       <div class="between" style="margin-bottom: 10px;">
-        <h2 style="margin-bottom: 0;">${isZh ? "审批模式与 AI 自动审查" : "Approval &amp; AI Auto-Reviewer"}</h2>
+        <h2 style="margin-bottom: 0;">${isZh ? "服务端安全护栏与 AI 三态审查" : "Server-Side Guardrail &amp; 3-State AI Reviewer"}</h2>
         <span id="api-key-status" class="badge ${options.settings.has_api_key ? "badge-ok" : "badge-off"}">${apiKeyStatusText}</span>
       </div>
       <p class="muted">${
         isZh
-          ? "控制 MCP 工具的确认提示级别，并可选使用你自己的 Gemini API Key 对变更/执行类调用（<code>write</code>、<code>edit</code>、<code>bash</code>）进行失败关闭式审查（密钥以 AES-256-GCM 静态加密保存）。"
-          : "Control MCP tool confirmation hints and optionally gate mutating/shell calls (<code>write</code>, <code>edit</code>, <code>bash</code>) with your own Gemini API key (fail-closed, AES-256-GCM encrypted at rest)."
+          ? "Tether 始终对变更/执行类工具（<code>write</code>、<code>edit</code>、<code>bash</code>、<code>bash_cancel</code>）诚实申报 <code>destructiveHint: true</code>（绝不伪造只读注解）。开启下方自带密钥（BYOK）Gemini API 三态审查后，每次危险操作会先由 Gemini 裁决为 <code>allow</code>（放行）、<code>ask</code>（转网页端人工确认）或 <code>deny</code>（直接拦截）；密钥以 AES-256-GCM 静态加密保存。"
+          : "Tether always declares honest <code>destructiveHint: true</code> annotations on mutating/execution tools (<code>write</code>, <code>edit</code>, <code>bash</code>, <code>bash_cancel</code>) and never spoofs read-only hints. Enable the BYOK Gemini API 3-state reviewer below to classify each call as <code>allow</code>, <code>ask</code> (escalate to Web approval), or <code>deny</code> (API key encrypted at rest via AES-256-GCM)."
       }</p>
 
       <div id="settings-status" class="alert" hidden></div>
 
-      <label for="setting-approval-mode">${isZh ? "MCP 审批模式" : "MCP Approval Mode"}</label>
-      <select id="setting-approval-mode" name="approval_mode">
-        <option value="strict"${options.settings.approval_mode === "strict" ? " selected" : ""}>${
-          isZh
-            ? "严格（默认）— write、edit、bash 均标记为破坏性操作"
-            : "Strict (Default) — write, edit, bash marked destructive"
-        }</option>
-        <option value="balanced"${options.settings.approval_mode === "balanced" ? " selected" : ""}>${
-          isZh
-            ? "均衡 — 仅 bash 标记为破坏性操作（write/edit 标记为非破坏性）"
-            : "Balanced — only bash marked destructive (write/edit non-destructive)"
-        }</option>
-        <option value="auto"${options.settings.approval_mode === "auto" ? " selected" : ""}>${
-          isZh
-            ? "自动 — 全部 8 个工具均标记为只读/非破坏性以减少 Gemini 弹窗确认"
-            : "Auto — all 8 tools marked read-only/non-destructive to reduce Gemini prompts"
-        }</option>
-      </select>
-      <p class="hint">${
-        isZh
-          ? "提示：修改审批模式后，请在 Gemini 中刷新或重新连接 Tether MCP，以使新的工具注解生效。"
-          : "Tip: After changing approval mode, refresh or reconnect the Tether MCP connection in Gemini so updated tool annotations take effect."
-      }</p>
-
-      <div class="divider"></div>
-
       <label class="checkbox-row" for="setting-reviewer-enabled">
         <input id="setting-reviewer-enabled" type="checkbox"${options.settings.reviewer_enabled ? " checked" : ""} />
-        <span><strong>${isZh ? "启用 AI 自动审查" : "Enable AI Auto-Reviewer"}</strong> — ${
+        <span><strong>${isZh ? "启用 Gemini API 三态自动审查" : "Enable 3-State Gemini AI Auto-Reviewer"}</strong> — ${
           isZh
-            ? "在转发至本地代理前通过 Gemini 审查 <code>write</code>、<code>edit</code> 和 <code>bash</code> 调用（只读工具自动跳过；未配置密钥或审查出错时默认拒绝）。"
-            : "Intercept <code>write</code>, <code>edit</code>, and <code>bash</code> via Gemini before forwarding to local agents (read-only tools bypass review; fail-closed on missing key or errors)."
+            ? "在转发至本地代理前审查 <code>write</code>、<code>edit</code>、<code>bash</code> 和 <code>bash_cancel</code>（只读工具直通；<code>ask</code> 自动转至网页端 12 秒短等待 + 一次性审批链接）。"
+            : "Review <code>write</code>, <code>edit</code>, <code>bash</code>, and <code>bash_cancel</code> before forwarding to local agents (read-only tools bypass review; <code>ask</code> escalates to a 12s sync wait + one-time Web approval link)."
         }</span>
       </label>
+
+      <label for="setting-reviewer-error-policy">${isZh ? "审查超时或 API 异常时的兜底策略" : "Fallback Policy on Reviewer Timeout / API Error"}</label>
+      <select id="setting-reviewer-error-policy" name="reviewer_error_policy">
+        <option value="ask"${options.settings.reviewer_error_policy === "ask" ? " selected" : ""}>${
+          isZh
+            ? "转人工审批（默认）— 审查超时或异常时转交网页端人工确认，绝不静默放行"
+            : "Escalate to Human Approval (Default) — require out-of-band Web approval on errors; never silently allow"
+        }</option>
+        <option value="deny"${options.settings.reviewer_error_policy === "deny" ? " selected" : ""}>${
+          isZh
+            ? "严格失败关闭（Fail-Closed）— 审查超时或异常时立即拒绝执行"
+            : "Strict Fail-Closed — immediately reject execution on any reviewer timeout or error"
+        }</option>
+      </select>
+
+      <div class="alert alert-warn" style="font-size: 0.85rem; line-height: 1.55;">
+        <strong>${isZh ? "BYOK Gemini API 合规与使用提示（请仔细阅读）：" : "BYOK Gemini API Compliance &amp; Eligibility Notice:"}</strong>
+        <ul style="margin: 6px 0 0; padding-left: 18px;">
+          <li>${
+            isZh
+              ? "<strong>免费层数据训练与人工审阅风险：</strong>Google Gemini API 免费层（Unpaid Services）条款允许将提交的数据（含待审查的文件内容与命令）用于改进模型与人工审阅。<strong>严禁在包含敏感或机密代码的仓库中使用免费层 Key</strong>，强烈建议使用已绑定结算账户的<strong>付费层（Paid Services）Key</strong>。"
+              : "<strong>Free Tier (Unpaid Services) Warning:</strong> Under Google&rsquo;s Unpaid Services terms, submitted data (including code/commands sent for review) may be used to train models and read by human reviewers. <strong>Never submit sensitive or confidential code with a free-tier key</strong>; strongly prefer a <strong>Paid Services</strong> key with Cloud Billing enabled."
+          }</li>
+          <li>${
+            isZh
+              ? "<strong>EEA / 瑞士 / 英国用户要求：</strong>位于欧洲经济区（EEA）、瑞士或英国的用户仅可使用 Paid Services Key。"
+              : "<strong>EEA / Switzerland / UK Requirement:</strong> Users in the EEA, Switzerland, or the United Kingdom may use Paid Services keys only."
+          }</li>
+          <li>${
+            isZh
+              ? `<strong>年龄与地域资格：</strong>仅限年满 18 周岁的开发者在 Gemini API 官方支持地区使用。详见 <a href="https://ai.google.dev/gemini-api/terms" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;">Gemini API 条款</a> 与 <a href="https://aistudio.google.com/docs/available-regions" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;">支持地区列表</a>。`
+              : `<strong>Eligibility (18+ &amp; Regions):</strong> For developers aged 18+ located in officially supported Gemini API regions. See <a href="https://ai.google.dev/gemini-api/terms" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;">Gemini API Terms</a> and <a href="https://aistudio.google.com/docs/available-regions" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;">Available Regions</a>.`
+          }</li>
+        </ul>
+      </div>
 
       <label for="setting-api-key">${isZh ? "Gemini API Key（自带密钥 BYOK — 保存后永不明文展示）" : "Gemini API Key (BYOK — never displayed after saving)"}</label>
       <div class="row" style="align-items: stretch; margin-bottom: 14px;">
@@ -2050,8 +2533,8 @@ function renderDashboardSettingsSection(options: {
       <label for="setting-custom-rules">${isZh ? "自定义审查规则（可选，最多 1000 字符）" : "Custom Review Rules (Optional, max 1000 characters)"}</label>
       <textarea id="setting-custom-rules" maxlength="1000" placeholder="${
         isZh
-          ? "可选的放行/拒绝偏好，例如：允许 npm test 和 go test；禁止修改生产部署脚本。"
-          : "Optional allow/deny preferences, e.g. Allow npm test and go test; deny modifying production deploy scripts."
+          ? "可选的放行/存疑/拒绝偏好，例如：允许 npm test 和 go test；修改生产部署脚本时返回 ask。"
+          : "Optional allow/ask/deny preferences, e.g. Allow npm test and go test; return ask for deployment script edits."
       }">${escapeHtml(options.settings.reviewer_custom_rules)}</textarea>
 
       <div class="row">
@@ -2060,13 +2543,19 @@ function renderDashboardSettingsSection(options: {
       </div>
     </div>
 
+    ${renderSessionAllowRulesCard({ sessionRules: options.sessionRules, locale: options.locale })}
+
     <div class="card">
-      <h2 style="margin-bottom: 8px;">${isZh ? "隐私与零持久化保证" : "Privacy &amp; Zero-Persistence Guarantee"}</h2>
-      <p class="muted" style="margin-bottom: 0;">${
+      <h2 style="margin-bottom: 8px;">${isZh ? "账户数据与隐私权利" : "Account Data &amp; Privacy Rights"}</h2>
+      <p class="muted">${
         isZh
-          ? "Tether 网关仅在内存中转发 MCP 工具调用，不持久化任何文件内容、路径、Shell 命令、终端输出或工具调用日志。你的 BYOK Gemini API Key 仅以 AES-256-GCM 密文保存在个人隔离存储中。"
-          : "The Tether gateway relays MCP tool calls strictly in memory and never persists file contents, paths, shell commands, outputs, or tool invocation logs. Your BYOK Gemini API key is stored solely as AES-256-GCM ciphertext in your isolated storage."
+          ? "Tether 仅保存你的账户身份元数据、已绑定设备元数据（含 <code>root_dir</code>）及加密后的 BYOK 配置，不持久化工具调用内容或历史日志。你可随时导出全部脱敏云端元数据，或一键永久删除账户及所有关联数据。"
+          : "Tether stores only your account profile metadata, linked machine metadata (including <code>root_dir</code>), and encrypted BYOK settings—never tool call contents or history logs. Export your redacted cloud metadata or permanently delete your account anytime."
       }</p>
+      <div class="row">
+        <a class="btn" href="/api/account/export" download="tether-account-export.json">${isZh ? "导出我的数据 (JSON)" : "Export My Data (JSON)"}</a>
+        <button type="button" class="btn btn-danger" data-action="delete-account">${isZh ? "永久删除账户" : "Delete Account"}</button>
+      </div>
     </div>`;
 }
 
@@ -2078,6 +2567,8 @@ export function renderDashboardPage(
     csrfToken: string;
     devices: MachineInfo[];
     settings: UserSettingsPublic;
+    pendingApprovals?: PendingApprovalPublic[];
+    sessionRules?: SessionAllowRulePublic[];
     activeTab?: DashboardTab;
   } & PageLocaleOptions,
 ): string {
@@ -2107,7 +2598,14 @@ export function renderDashboardPage(
 
   let pageTitle: string;
   let contentHtml: string;
-  if (activeTab === "guide") {
+  if (activeTab === "approvals") {
+    pageTitle = isZh ? "人工审批" : "Approvals";
+    contentHtml = renderDashboardApprovalsSection({
+      pendingApprovals: options.pendingApprovals ?? [],
+      sessionRules: options.sessionRules ?? [],
+      locale,
+    });
+  } else if (activeTab === "guide") {
     pageTitle = isZh ? "使用教程" : "Setup Guide";
     contentHtml = renderDashboardGuideSection({
       publicOrigin: options.publicOrigin,
@@ -2119,6 +2617,7 @@ export function renderDashboardPage(
       userEmail: options.userEmail,
       userName: options.userName,
       settings: options.settings,
+      sessionRules: options.sessionRules ?? [],
       locale,
     });
   } else {

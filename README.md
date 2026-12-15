@@ -1,6 +1,6 @@
 # Tether
 
-**Tether** is a multi-tenant remote local-machine control platform (BYO Machine) built specifically for **Gemini** (`gemini.google.com` and the Gemini mobile app) custom remote MCP integrations.
+**Tether** is an independent open-source multi-tenant remote local-machine control platform (BYO Machine) that **works with Gemini Custom Apps (MCP)** (`gemini.google.com` and the Gemini mobile app) and other MCP-compatible clients.
 
 Connect your laptop, workstation, or headless Linux server to Gemini without configuring public domains, reverse proxies, or port forwarding—while keeping every file read, edit, and shell command strictly on your own machine under Gemini's native confirmation UI and local directory guardrails.
 
@@ -39,12 +39,13 @@ Connect your laptop, workstation, or headless Linux server to Gemini without con
 ### Design Highlights
 
 - **Single Shared MCP URL**: Every user connects Gemini to the same gateway endpoint (`https://<tether-host>/mcp`). OAuth 2.1 tokens route each request to the user's isolated `UserHubDO`, and adding new machines requires zero reconfiguration in Gemini.
-- **Gemini-Specialized**:
+- **Works with Gemini Custom Apps (MCP)**:
   - Streamable HTTP transport (`/mcp`), RFC 9728 / RFC 8414 discovery, PKCE (`S256`), Dynamic Client Registration (DCR), and long `state` support (≥ 4 KiB).
-  - Strict **MCP Tool Annotations** split:
-    - **5 read-only tools** (`list_machines`, `read`, `glob`, `grep`, `bash_status`): `readOnlyHint: true, destructiveHint: false, openWorldHint: false` → run silently without interrupting the conversation.
-    - **3 mutating/execution tools** (`write`, `edit`, `bash`): `readOnlyHint: false, destructiveHint: true` with explicit `path`/`command` + `reason` fields → trigger Gemini's native confirmation card before running.
-  - **15-second bash handoff**: `bash` waits up to 15s synchronously to stay safely within Gemini's HTTP timeout; long-running commands automatically promote to a local background job and return a `job_id` for `bash_status`.
+  - Strictly honest **MCP Tool Annotations** split (zero annotation spoofing):
+    - **5 read-only tools** (`list_machines`, `read`, `glob`, `grep`, `bash_status`): `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false`.
+    - **4 mutating/execution tools** (`write`, `edit`, `bash`, `bash_cancel`): always `readOnlyHint: false, destructiveHint: true` with explicit `path`/`command`/`job_id` + `reason` fields.
+  - **Defense-in-Depth 3-State BYOK AI Reviewer + Web Approvals**: Optional BYOK Gemini API reviewer classifies mutating/exec calls into `allow` / `ask` / `deny`; uncertain (`ask`) calls wait briefly (~12s) for instant out-of-band Web approval or hand off a one-time `/approvals/<id>` link with optional 30-minute session allow rules for similar actions.
+  - **15-second bash handoff**: `bash` waits up to 15s synchronously to stay safely within ~30s HTTP timeouts; long-running commands automatically promote to a local background job and return a `job_id` for `bash_status` / `bash_cancel`.
 - **Near-Zero Idle Cost**: Each user's `UserHubDO` uses Cloudflare Durable Objects WebSocket Hibernation with `setWebSocketAutoResponse("ping", "pong")`, keeping machine connections alive without waking the DO during idle heartbeats.
 
 ---
@@ -168,3 +169,11 @@ make check
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System design, OAuth 2.1 flow, DO WebSocket Hibernation lifecycle, and security model.
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — Complete normative specification for `/mcp` tools, Agent WSS frames, Device Flow / Web APIs, and D1 / DO SQLite schemas.
+
+---
+
+## Disclaimer & Trademark Attribution
+
+Tether is an independent open-source project and is **not affiliated with, sponsored by, or endorsed by Google LLC**. Google and Gemini are trademarks of Google LLC.
+
+> Tether 为独立开源项目，与 Google LLC 无隶属、赞助或背书关系。Google 与 Gemini 为 Google LLC 的商标。

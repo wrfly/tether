@@ -1,9 +1,10 @@
 import { z } from "zod";
-import { redactSecret } from "./crypto";
-import { logEvent, type OAuthUserProps, type TetherEnv } from "./env";
+import { randomBase64Url, redactSecret, sha256Hex } from "./crypto";
+import { getPublicOrigin, logEvent, type OAuthUserProps, type TetherEnv } from "./env";
 import {
+  APPROVAL_SYNC_WAIT_MS,
   ERROR_CODES,
-  getMcpToolsForApprovalMode,
+  getHonestMcpTools,
   isReviewedToolName,
   MAX_BASH_COMMAND_CHARS,
   MAX_BASH_MAX_RUNTIME_SEC,
@@ -12,6 +13,8 @@ import {
   MAX_WRITE_CONTENT_BYTES,
   TOOL_NAMES,
   truncateToolOutput,
+  type PendingApprovalSummary,
+  type ReviewedToolName,
   type ToolName,
 } from "./protocol";
 import { reviewToolCall } from "./reviewer";
@@ -30,6 +33,7 @@ const utf8Encoder = new TextEncoder();
 
 const machineSchema = z.string().min(1).optional();
 const reasonSchema = z.string().min(1);
+const approvalIdSchema = z.string().min(1).max(128).optional();
 
 const TOOL_ARG_SCHEMAS: Record<ToolName, z.ZodType<ToolArgs>> = {
   list_machines: z.object({}).strict(),
@@ -67,8 +71,15 @@ const TOOL_ARG_SCHEMAS: Record<ToolName, z.ZodType<ToolArgs>> = {
       wait_sec: z.number().int().min(0).max(15).optional(),
       stdout_offset: z.number().int().min(0).optional(),
       stderr_offset: z.number().int().min(0).optional(),
-      cancel: z.boolean().optional(),
       machine: machineSchema,
+    })
+    .strict(),
+  bash_cancel: z
+    .object({
+      job_id: z.string().min(1),
+      reason: reasonSchema,
+      machine: machineSchema,
+      approval_id: approvalIdSchema,
     })
     .strict(),
   write: z
@@ -78,6 +89,7 @@ const TOOL_ARG_SCHEMAS: Record<ToolName, z.ZodType<ToolArgs>> = {
       create_dirs: z.boolean().optional(),
       reason: reasonSchema,
       machine: machineSchema,
+      approval_id: approvalIdSchema,
     })
     .strict(),
   edit: z
@@ -88,6 +100,7 @@ const TOOL_ARG_SCHEMAS: Record<ToolName, z.ZodType<ToolArgs>> = {
       replace_all: z.boolean().optional(),
       reason: reasonSchema,
       machine: machineSchema,
+      approval_id: approvalIdSchema,
     })
     .strict(),
   bash: z
@@ -98,9 +111,176 @@ const TOOL_ARG_SCHEMAS: Record<ToolName, z.ZodType<ToolArgs>> = {
       max_runtime_sec: z.number().int().min(1).max(MAX_BASH_MAX_RUNTIME_SEC).optional(),
       reason: reasonSchema,
       machine: machineSchema,
+      approval_id: approvalIdSchema,
     })
     .strict(),
 };
+
+const MAX_APPROVAL_PREVIEW_CHARS = 1500;
+const UNGROUPABLE_BASH_COMMANDS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "fish",
+  "ksh",
+  "csh",
+  "python",
+  "python3",
+  "node",
+  "deno",
+  "bun",
+  "perl",
+  "ruby",
+  "php",
+  "awk",
+  "eval",
+  "exec",
+  "sudo",
+  "su",
+  "doas",
+  "rm",
+  "dd",
+  "mkfs",
+  "chmod",
+  "chown",
+  "curl",
+  "wget",
+  "nc",
+  "ncat",
+  "ssh",
+  "scp",
+  "rsync",
+  "env",
+  "xargs",
+]);
+
+function truncatePreview(text: string, maxChars = MAX_APPROVAL_PREVIEW_CHARS): {
+  text: string;
+  truncated: boolean;
+} {
+  if (text.length <= maxChars) {
+    return { text, truncated: false };
+  }
+  return {
+    text: `${text.slice(0, maxChars)}\n... [truncated ${text.length - maxChars} chars]`,
+    truncated: true,
+  };
+}
+
+/**
+ * Computes a deterministic SHA-256 hash over all execution-affecting arguments
+ * (excluding routing `machine`, `approval_id`, and human prose `reason`),
+ * binding an approval strictly to the exact operation to prevent tampering.
+ */
+export async function computeExecArgsHash(
+  tool: ReviewedToolName,
+  args: ToolArgs,
+): Promise<string> {
+  const canonical: Record<string, unknown> = {};
+  const keys = Object.keys(args)
+    .filter((k) => k !== "machine" && k !== "approval_id" && k !== "reason" && args[k] !== undefined)
+    .sort();
+  for (const k of keys) {
+    canonical[k] = args[k];
+  }
+  return sha256Hex(JSON.stringify({ tool, args: canonical }));
+}
+
+function computeSessionAllowScope(
+  tool: ReviewedToolName,
+  args: ToolArgs,
+  machineName: string,
+): { scopeKey: string; scopeLabel: string } {
+  if (tool === "write") {
+    return { scopeKey: "write", scopeLabel: `write (${machineName})` };
+  }
+  if (tool === "edit") {
+    return { scopeKey: "edit", scopeLabel: `edit (${machineName})` };
+  }
+  if (tool === "bash_cancel") {
+    return { scopeKey: "bash_cancel", scopeLabel: `bash_cancel (${machineName})` };
+  }
+
+  // For `bash`, only allow grouping clean single-command invocations with a safe base command.
+  const cmd = typeof args.command === "string" ? args.command.trim() : "";
+  if (!cmd || /[;&|`$><\r\n]/.test(cmd)) {
+    return { scopeKey: "", scopeLabel: "" };
+  }
+  const firstToken = cmd.split(/\s+/)[0] ?? "";
+  const baseCmd = firstToken.includes("/") ? (firstToken.split("/").pop() ?? "") : firstToken;
+  if (!baseCmd || !/^[a-zA-Z0-9._-]{1,40}$/.test(baseCmd)) {
+    return { scopeKey: "", scopeLabel: "" };
+  }
+  if (UNGROUPABLE_BASH_COMMANDS.has(baseCmd.toLowerCase())) {
+    return { scopeKey: "", scopeLabel: "" };
+  }
+  return {
+    scopeKey: `bash:${baseCmd.toLowerCase()}`,
+    scopeLabel: `bash: ${baseCmd} (${machineName})`,
+  };
+}
+
+function buildApprovalSummary(tool: ReviewedToolName, args: ToolArgs): PendingApprovalSummary {
+  const summary: PendingApprovalSummary = {};
+  if (typeof args.reason === "string") {
+    summary.reason = args.reason.slice(0, 400);
+  }
+  if (typeof args.path === "string") {
+    summary.path = args.path.slice(0, 500);
+  }
+  if (typeof args.cwd === "string") {
+    summary.cwd = args.cwd.slice(0, 500);
+  }
+  if (typeof args.job_id === "string") {
+    summary.job_id = args.job_id.slice(0, 128);
+  }
+  if (tool === "bash" && typeof args.command === "string") {
+    const t = truncatePreview(args.command);
+    summary.command = t.text;
+    if (t.truncated) summary.preview_truncated = true;
+  } else if (tool === "write" && typeof args.content === "string") {
+    const t = truncatePreview(args.content);
+    summary.preview = t.text;
+    if (t.truncated) summary.preview_truncated = true;
+  } else if (tool === "edit") {
+    const oldStr = typeof args.old_string === "string" ? args.old_string : "";
+    const newStr = typeof args.new_string === "string" ? args.new_string : "";
+    const diffLike = `--- old\n${oldStr}\n+++ new\n${newStr}`;
+    const t = truncatePreview(diffLike);
+    summary.preview = t.text;
+    if (t.truncated) summary.preview_truncated = true;
+  }
+  return summary;
+}
+
+function formatApprovalRequiredMessage(options: {
+  tool: ReviewedToolName;
+  machineName: string;
+  risk: string;
+  reason: string;
+  approvalId: string;
+  approvalUrl: string;
+}): string {
+  return [
+    `Human confirmation required for '${options.tool}' on machine '${options.machineName}' (risk: ${options.risk}).`,
+    `Reviewer note: ${options.reason}`,
+    `Approval URL (valid 5 minutes): ${options.approvalUrl}`,
+    `Approval ID: ${options.approvalId}`,
+    `Please ask the user to open the Approval URL above to approve or deny this action. After they approve, retry this exact tool call with approval_id="${options.approvalId}".`,
+  ].join("\n");
+}
+
+function resolveSyncWaitMs(env: TetherEnv): number {
+  const raw = env.APPROVAL_SYNC_WAIT_MS?.trim();
+  if (raw) {
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isFinite(parsed) && parsed >= 10 && parsed <= 15_000) {
+      return parsed;
+    }
+  }
+  return APPROVAL_SYNC_WAIT_MS;
+}
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -164,6 +344,7 @@ function isToolName(value: string): value is ToolName {
 async function handleSingleRpcMessage(
   raw: unknown,
   userId: string,
+  publicOrigin: string,
   env: TetherEnv,
 ): Promise<JsonRpcResponse | null> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -212,9 +393,7 @@ async function handleSingleRpcMessage(
     }
 
     case "tools/list": {
-      const hub = env.USER_HUB.getByName(userId);
-      const settings = await hub.getSettings();
-      return rpcResult(id, { tools: getMcpToolsForApprovalMode(settings.approval_mode) });
+      return rpcResult(id, { tools: getHonestMcpTools() });
     }
 
     case "tools/call": {
@@ -269,58 +448,249 @@ async function handleSingleRpcMessage(
       const callId = crypto.randomUUID();
       const hub = env.USER_HUB.getByName(userId);
 
-      // Independent AI Auto-Reviewer gate for mutating/exec tools (write, edit, bash).
+      // Independent 3-state AI Auto-Reviewer + Out-of-Band Web Approval gate for
+      // mutating/exec tools (write, edit, bash, bash_cancel).
       // Read-only tools (list_machines, read, glob, grep, bash_status) bypass review.
       if (isReviewedToolName(params.name)) {
-        const reviewerCfg = await hub.getReviewerRuntimeConfig();
-        if (reviewerCfg.reviewer_enabled) {
-          if (!reviewerCfg.has_api_key || !reviewerCfg.api_key) {
-            const msg = reviewerCfg.decrypt_error
-              ? "AI auto-reviewer could not decrypt your stored Gemini API key. Please re-save your API key in the Tether console."
-              : "AI auto-reviewer is enabled, but no Gemini API key is configured. Please configure your Gemini API key in the Tether console.";
-            logEvent("warn", "ai_reviewer_blocked", {
-              user_id: userId,
-              call_id: callId,
-              tool: params.name,
-              status: "review_error",
-              reason_code: reviewerCfg.decrypt_error ? "decrypt_error" : "missing_api_key",
-            });
-            return rpcResult(id, mcpToolError(ERROR_CODES.REVIEW_ERROR, msg));
-          }
+        const requestedMachine =
+          typeof parsed.data.machine === "string" && parsed.data.machine.trim().length > 0
+            ? parsed.data.machine.trim()
+            : undefined;
+        const explicitApprovalId =
+          typeof parsed.data.approval_id === "string" && parsed.data.approval_id.trim().length > 0
+            ? parsed.data.approval_id.trim()
+            : undefined;
 
-          const review = await reviewToolCall({
-            tool: params.name,
-            args: parsed.data,
-            model: reviewerCfg.reviewer_model,
-            apiKey: reviewerCfg.api_key,
-            customRules: reviewerCfg.reviewer_custom_rules,
-          });
+        const targetMachine = await hub.resolveTargetMachineInfo(requestedMachine);
+        if (!targetMachine.ok) {
+          return rpcResult(id, mcpToolError(targetMachine.error.code, targetMachine.error.message));
+        }
 
-          if (!review.allowed) {
-            logEvent("warn", "ai_reviewer_blocked", {
-              user_id: userId,
-              call_id: callId,
-              tool: params.name,
-              status: review.status,
-              risk: review.risk ?? null,
-              model: reviewerCfg.reviewer_model,
-              duration_ms: review.durationMs,
-              http_status: review.httpStatus ?? null,
-              ...(review.status === "review_error"
-                ? { reason: redactSecret(review.reason, reviewerCfg.api_key) }
-                : {}),
-            });
-            return rpcResult(id, mcpToolError(review.errorCode, review.message));
-          }
+        const argsHash = await computeExecArgsHash(params.name, parsed.data);
+        const consumed = await hub.consumeApproval({
+          approvalId: explicitApprovalId,
+          deviceId: targetMachine.deviceId,
+          tool: params.name,
+          argsHash,
+        });
 
-          logEvent("info", "ai_reviewer_allowed", {
+        let approvedByHuman = false;
+        if (consumed.status === "consumed") {
+          approvedByHuman = true;
+          logEvent("info", "human_approval_consumed", {
             user_id: userId,
             call_id: callId,
+            device_id: targetMachine.deviceId,
             tool: params.name,
-            risk: review.risk,
-            model: reviewerCfg.reviewer_model,
-            duration_ms: review.durationMs,
           });
+        } else if (consumed.status === "mismatch") {
+          logEvent("warn", "human_approval_mismatch", {
+            user_id: userId,
+            call_id: callId,
+            device_id: targetMachine.deviceId,
+            tool: params.name,
+          });
+          return rpcResult(
+            id,
+            mcpToolError(
+              ERROR_CODES.APPROVAL_MISMATCH,
+              "Approval ID does not match the tool name, target machine, or exact execution arguments. Request a fresh approval.",
+            ),
+          );
+        } else if (consumed.status === "denied") {
+          return rpcResult(
+            id,
+            mcpToolError(
+              ERROR_CODES.APPROVAL_DENIED,
+              `User denied '${params.name}' on machine '${targetMachine.machineName}'.`,
+            ),
+          );
+        } else if (consumed.status === "expired") {
+          return rpcResult(
+            id,
+            mcpToolError(
+              ERROR_CODES.APPROVAL_EXPIRED,
+              "The provided approval_id has expired, does not exist, or has already been used.",
+            ),
+          );
+        } else if (consumed.status === "pending") {
+          const approvalUrl = `${publicOrigin}/approvals/${encodeURIComponent(consumed.approval.approval_id)}`;
+          return rpcResult(
+            id,
+            mcpToolError(
+              ERROR_CODES.APPROVAL_REQUIRED,
+              formatApprovalRequiredMessage({
+                tool: params.name,
+                machineName: targetMachine.machineName,
+                risk: consumed.approval.ai_risk,
+                reason: consumed.approval.ai_reason,
+                approvalId: consumed.approval.approval_id,
+                approvalUrl,
+              }),
+            ),
+          );
+        }
+
+        if (!approvedByHuman) {
+          const reviewerCfg = await hub.getReviewerRuntimeConfig();
+          if (reviewerCfg.reviewer_enabled) {
+            if (!reviewerCfg.has_api_key || !reviewerCfg.api_key) {
+              const errMsg = reviewerCfg.decrypt_error
+                ? "AI auto-reviewer could not decrypt your stored Gemini API key. Please re-save your API key in the Tether console."
+                : "AI auto-reviewer is enabled, but no Gemini API key is configured. Please configure your Gemini API key in the Tether console.";
+              logEvent("warn", "ai_reviewer_blocked", {
+                user_id: userId,
+                call_id: callId,
+                tool: params.name,
+                status: "review_error",
+                reason_code: reviewerCfg.decrypt_error ? "decrypt_error" : "missing_api_key",
+              });
+              return rpcResult(id, mcpToolError(ERROR_CODES.REVIEW_ERROR, errMsg));
+            }
+
+            const review = await reviewToolCall({
+              tool: params.name,
+              args: parsed.data,
+              model: reviewerCfg.reviewer_model,
+              apiKey: reviewerCfg.api_key,
+              customRules: reviewerCfg.reviewer_custom_rules,
+            });
+
+            if (review.allowed) {
+              logEvent("info", "ai_reviewer_allowed", {
+                user_id: userId,
+                call_id: callId,
+                tool: params.name,
+                risk: review.risk,
+                model: reviewerCfg.reviewer_model,
+                duration_ms: review.durationMs,
+              });
+            } else if (review.status === "review_denied") {
+              logEvent("warn", "ai_reviewer_blocked", {
+                user_id: userId,
+                call_id: callId,
+                tool: params.name,
+                status: review.status,
+                risk: review.risk ?? null,
+                model: reviewerCfg.reviewer_model,
+                duration_ms: review.durationMs,
+                http_status: review.httpStatus ?? null,
+              });
+              return rpcResult(id, mcpToolError(review.errorCode, review.message));
+            } else if (
+              review.status === "review_error" &&
+              reviewerCfg.reviewer_error_policy === "deny"
+            ) {
+              logEvent("warn", "ai_reviewer_blocked", {
+                user_id: userId,
+                call_id: callId,
+                tool: params.name,
+                status: review.status,
+                risk: null,
+                model: reviewerCfg.reviewer_model,
+                duration_ms: review.durationMs,
+                http_status: review.httpStatus ?? null,
+                reason: redactSecret(review.reason, reviewerCfg.api_key),
+              });
+              return rpcResult(id, mcpToolError(review.errorCode, review.message));
+            } else {
+              // Either AI returned `ask` (uncertain) OR `review_error` with `reviewer_error_policy === "ask"`.
+              const isAiAsk = review.status === "review_ask";
+              const aiRisk = isAiAsk ? review.risk : "medium";
+              const aiReason = isAiAsk
+                ? review.reason
+                : redactSecret(review.message, reviewerCfg.api_key);
+              const { scopeKey, scopeLabel } = computeSessionAllowScope(
+                params.name,
+                parsed.data,
+                targetMachine.machineName,
+              );
+
+              // Session allowlist reduces tab-switching ONLY for AI `ask` verdicts (never for `deny` or `review_error`).
+              let sessionAllowed = false;
+              if (isAiAsk && scopeKey) {
+                sessionAllowed = await hub.hasActiveSessionAllowRule({
+                  deviceId: targetMachine.deviceId,
+                  tool: params.name,
+                  scopeKey,
+                });
+              }
+
+              if (sessionAllowed) {
+                logEvent("info", "ai_reviewer_session_allowed", {
+                  user_id: userId,
+                  call_id: callId,
+                  device_id: targetMachine.deviceId,
+                  tool: params.name,
+                  risk: aiRisk,
+                });
+              } else {
+                const approvalId = `apr_${randomBase64Url(16)}`;
+                const summary = buildApprovalSummary(params.name, parsed.data);
+                const awaited = await hub.createAndAwaitApproval({
+                  approvalId,
+                  deviceId: targetMachine.deviceId,
+                  machineName: targetMachine.machineName,
+                  tool: params.name,
+                  argsHash,
+                  scopeKey,
+                  scopeLabel,
+                  summary,
+                  aiRisk,
+                  aiReason,
+                  syncWaitMs: resolveSyncWaitMs(env),
+                });
+
+                if (awaited.outcome === "denied") {
+                  logEvent("warn", "human_approval_denied", {
+                    user_id: userId,
+                    call_id: callId,
+                    device_id: targetMachine.deviceId,
+                    tool: params.name,
+                  });
+                  return rpcResult(
+                    id,
+                    mcpToolError(
+                      ERROR_CODES.APPROVAL_DENIED,
+                      `User denied '${params.name}' on machine '${targetMachine.machineName}'.`,
+                    ),
+                  );
+                }
+
+                if (awaited.outcome === "timeout") {
+                  const approvalUrl = `${publicOrigin}/approvals/${encodeURIComponent(approvalId)}`;
+                  logEvent("info", "human_approval_required_async", {
+                    user_id: userId,
+                    call_id: callId,
+                    device_id: targetMachine.deviceId,
+                    tool: params.name,
+                    risk: aiRisk,
+                  });
+                  return rpcResult(
+                    id,
+                    mcpToolError(
+                      ERROR_CODES.APPROVAL_REQUIRED,
+                      formatApprovalRequiredMessage({
+                        tool: params.name,
+                        machineName: targetMachine.machineName,
+                        risk: aiRisk,
+                        reason: aiReason,
+                        approvalId,
+                        approvalUrl,
+                      }),
+                    ),
+                  );
+                }
+
+                logEvent("info", "human_approval_sync_approved", {
+                  user_id: userId,
+                  call_id: callId,
+                  device_id: targetMachine.deviceId,
+                  tool: params.name,
+                });
+              }
+            }
+          }
         }
       }
 
@@ -363,10 +733,11 @@ function extractRpcId(raw: unknown): string | number | null {
 async function safeHandleSingleRpcMessage(
   raw: unknown,
   userId: string,
+  publicOrigin: string,
   env: TetherEnv,
 ): Promise<JsonRpcResponse | null> {
   try {
-    return await handleSingleRpcMessage(raw, userId, env);
+    return await handleSingleRpcMessage(raw, userId, publicOrigin, env);
   } catch (err) {
     logEvent("error", "mcp_handler_error", {
       user_id: userId,
@@ -438,6 +809,8 @@ export const mcpApiHandler: ExportedHandler<TetherEnv> & {
       });
     }
 
+    const publicOrigin = getPublicOrigin(request, env);
+
     if (Array.isArray(body)) {
       if (body.length === 0) {
         return Response.json(rpcError(null, -32600, "Invalid Request: empty batch"), {
@@ -456,7 +829,9 @@ export const mcpApiHandler: ExportedHandler<TetherEnv> & {
       }
       try {
         const responses = (
-          await Promise.all(body.map((item) => safeHandleSingleRpcMessage(item, userId, env)))
+          await Promise.all(
+            body.map((item) => safeHandleSingleRpcMessage(item, userId, publicOrigin, env)),
+          )
         ).filter((r): r is JsonRpcResponse => r !== null);
 
         if (responses.length === 0) {
@@ -478,7 +853,7 @@ export const mcpApiHandler: ExportedHandler<TetherEnv> & {
     }
 
     try {
-      const response = await handleSingleRpcMessage(body, userId, env);
+      const response = await handleSingleRpcMessage(body, userId, publicOrigin, env);
       if (response === null) {
         return new Response(null, { status: 202 });
       }

@@ -473,3 +473,33 @@ export async function touchDeviceMetadata(
     )
     .run();
 }
+
+export async function listAllDevicesForUser(
+  db: D1Database,
+  userId: string,
+): Promise<DeviceRecord[]> {
+  const res = await db
+    .prepare(
+      `SELECT * FROM devices
+       WHERE user_id = ?
+       ORDER BY created_at ASC`,
+    )
+    .bind(userId)
+    .all<DeviceRecord>();
+  return res.results;
+}
+
+/**
+ * Atomically deletes all D1 records belonging to `userId` (`device_codes`,
+ * `devices`, and `users`) in a single batch for self-service account deletion.
+ */
+export async function deleteUserAccountData(
+  db: D1Database,
+  userId: string,
+): Promise<void> {
+  await db.batch([
+    db.prepare("DELETE FROM device_codes WHERE user_id = ?").bind(userId),
+    db.prepare("DELETE FROM devices WHERE user_id = ?").bind(userId),
+    db.prepare("DELETE FROM users WHERE id = ?").bind(userId),
+  ]);
+}

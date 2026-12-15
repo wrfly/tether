@@ -24,7 +24,7 @@ describe("Tether Gateway Worker scaffold", () => {
       ok: true,
       service: "tether-gateway",
       protocol_version: PROTOCOL_VERSION,
-      tools_count: 8,
+      tools_count: 9,
     });
   });
 
@@ -132,8 +132,8 @@ describe("UserHubDO SQLite persistence and isolation", () => {
 });
 
 describe("Protocol contract and 64 KiB truncation", () => {
-  it("exposes all 8 MCP tools with strict read-only vs destructive annotations", () => {
-    expect(MCP_TOOLS).toHaveLength(8);
+  it("exposes all 9 MCP tools with strictly honest read-only vs destructive annotations", () => {
+    expect(MCP_TOOLS).toHaveLength(9);
 
     const readOnlyTools = ["list_machines", "read", "glob", "grep", "bash_status"] as const;
     for (const name of readOnlyTools) {
@@ -143,7 +143,7 @@ describe("Protocol contract and 64 KiB truncation", () => {
       expect(tool.annotations.openWorldHint).toBe(false);
     }
 
-    const destructiveTools = ["write", "edit", "bash"] as const;
+    const destructiveTools = ["write", "edit", "bash", "bash_cancel"] as const;
     for (const name of destructiveTools) {
       const tool = MCP_TOOLS_BY_NAME[name];
       expect(tool.annotations.readOnlyHint).toBe(false);

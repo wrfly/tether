@@ -19,6 +19,7 @@ export interface TetherEnv extends Env {
   GITHUB_CLIENT_SECRET?: string;
   SESSION_SECRET?: string;
   DEV_MODE?: string;
+  APPROVAL_SYNC_WAIT_MS?: string;
 }
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
