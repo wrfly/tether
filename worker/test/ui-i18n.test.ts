@@ -3,6 +3,7 @@ import { exports } from "cloudflare:workers";
 import { detectAcceptLanguage, LANG_COOKIE_NAME } from "../src/i18n";
 import { GITHUB_REPO_URL, GOOGLE_SITE_VERIFICATION_TOKEN } from "../src/ui";
 import {
+  connectMockAgent,
   CookieJar,
   provisionDevice,
   setupTestDb,
@@ -253,98 +254,140 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
       email: "bilingual@example.com",
       name: "Bilingual User",
     });
-    await provisionDevice(jar, "dev-macbook");
+    const devOnline = await provisionDevice(jar, "dev-macbook");
+    const devOffline = await provisionDevice(jar, "dev-backup");
+    const longRootDir = "/Users/bilingual/workspace/really-long-project-directory/tether";
+    const agent = await connectMockAgent(devOnline.device_token, {
+      name: "dev-macbook",
+      os: "darwin",
+      arch: "arm64",
+      root_dir: longRootDir,
+      agent_version: "0.2.0",
+    });
 
-    // 1. /dashboard (Devices) in Chinese via ?lang=zh
-    const zhDashRes = await jar.fetch("/dashboard?lang=zh");
-    expect(zhDashRes.status).toBe(200);
-    const zhDashHtml = await zhDashRes.text();
-    assertStrictCspAndNoInlineScript(zhDashRes, zhDashHtml);
-    assertHeaderAndFooterLayout(zhDashHtml);
-    expect(zhDashHtml).toContain('<html lang="zh-CN">');
-    expect(zhDashHtml).toContain("Tether 控制台");
-    expect(zhDashHtml).toContain('href="/dashboard" aria-current="page"');
-    expect(zhDashHtml).toContain('href="/dashboard/guide"');
-    expect(zhDashHtml).toContain('href="/dashboard/settings"');
-    expect(zhDashHtml).toContain(`data-copy-text="${TEST_ORIGIN}/mcp"`);
-    expect(zhDashHtml).toContain(`data-copy-text="tether login --gateway ${TEST_ORIGIN}"`);
-    expect(zhDashHtml).toContain('data-action="copy-text"');
-    expect(zhDashHtml).toContain("已绑定设备（1）");
-    expect(zhDashHtml).toContain("dev-macbook");
-    expect(zhDashHtml).not.toContain("审批模式与 AI 自动审查");
-    expect(zhDashHtml).not.toContain("近期审计日志");
-    expect(zhDashHtml).toContain('<script src="/assets/dashboard.js" defer></script>');
+    try {
+      // 1. /dashboard (Devices) in Chinese via ?lang=zh
+      const zhDashRes = await jar.fetch("/dashboard?lang=zh");
+      expect(zhDashRes.status).toBe(200);
+      const zhDashHtml = await zhDashRes.text();
+      assertStrictCspAndNoInlineScript(zhDashRes, zhDashHtml);
+      assertHeaderAndFooterLayout(zhDashHtml);
+      expect(zhDashHtml).toContain('<html lang="zh-CN">');
+      expect(zhDashHtml).toContain("Tether 控制台");
+      expect(zhDashHtml).toContain('href="/dashboard" aria-current="page"');
+      expect(zhDashHtml).toContain('href="/dashboard/guide"');
+      expect(zhDashHtml).toContain('href="/dashboard/settings"');
+      // Quick Connect one-click copy boxes for MCP URL and login command remain intact
+      expect(zhDashHtml).toContain(`data-copy-box data-copy-text="${TEST_ORIGIN}/mcp"`);
+      expect(zhDashHtml).toContain(`data-copy-box data-copy-text="tether login --gateway ${TEST_ORIGIN}"`);
+      expect(zhDashHtml).toContain('data-action="copy-text"');
+      expect(zhDashHtml).toContain("已绑定设备（2）");
+      expect(zhDashHtml).toContain("dev-macbook");
+      expect(zhDashHtml).toContain("dev-backup");
 
-    // 2. /dashboard/guide (Setup Guide) inherits zh cookie and provides copy boxes for MCP, login, up, service
-    const zhGuideRes = await jar.fetch("/dashboard/guide");
-    expect(zhGuideRes.status).toBe(200);
-    const zhGuideHtml = await zhGuideRes.text();
-    assertStrictCspAndNoInlineScript(zhGuideRes, zhGuideHtml);
-    assertHeaderAndFooterLayout(zhGuideHtml);
-    expect(zhGuideHtml).toContain('<html lang="zh-CN">');
-    expect(zhGuideHtml).toContain('href="/dashboard/guide" aria-current="page"');
-    expect(zhGuideHtml).toContain("Tether 使用教程");
-    expect(zhGuideHtml).toContain(`data-copy-text="${TEST_ORIGIN}/mcp"`);
-    expect(zhGuideHtml).toContain(`data-copy-text="tether login --gateway ${TEST_ORIGIN}"`);
-    expect(zhGuideHtml).toContain('data-copy-text="tether up --dir ./your-project"');
-    expect(zhGuideHtml).toContain('data-copy-text="tether service install --dir ./your-project"');
+      // Device table does NOT display visible device IDs or a "copy device ID" button
+      expect(zhDashHtml).not.toContain("copy-chip");
+      expect(zhDashHtml).not.toContain("复制设备 ID");
+      expect(zhDashHtml).not.toContain("Copy device ID");
+      expect(zhDashHtml).not.toContain(`data-copy-text="${devOnline.device_id}"`);
+      expect(zhDashHtml).not.toContain(`data-copy-text="${devOffline.device_id}"`);
+      expect(zhDashHtml).not.toContain(`>${devOnline.device_id}<`);
+      expect(zhDashHtml).not.toContain(`>${devOffline.device_id}<`);
+      // Action buttons keep internal data-device-id attributes for set-default / rename / revoke
+      expect(zhDashHtml).toContain(`data-action="set-default" data-device-id="${devOffline.device_id}"`);
+      expect(zhDashHtml).toContain(`data-action="rename" data-device-id="${devOnline.device_id}"`);
+      expect(zhDashHtml).toContain(`data-action="revoke" data-device-id="${devOnline.device_id}"`);
 
-    // 3. /dashboard/settings (Personal Settings) inherits zh cookie and shows Approval & AI Reviewer form
-    const zhSettingsRes = await jar.fetch("/dashboard/settings");
-    expect(zhSettingsRes.status).toBe(200);
-    const zhSettingsHtml = await zhSettingsRes.text();
-    assertStrictCspAndNoInlineScript(zhSettingsRes, zhSettingsHtml);
-    assertHeaderAndFooterLayout(zhSettingsHtml);
-    expect(zhSettingsHtml).toContain('<html lang="zh-CN">');
-    expect(zhSettingsHtml).toContain('href="/dashboard/settings" aria-current="page"');
-    expect(zhSettingsHtml).toContain("审批模式与 AI 自动审查");
-    expect(zhSettingsHtml).toContain("隐私与零持久化保证");
-    expect(zhSettingsHtml).not.toContain("近期审计日志");
+      // Root Dir renders as clean read-only plain text with title tooltip (not boxed <code> or <input>)
+      expect(zhDashHtml).toContain(
+        `<span class="device-path" title="${longRootDir}">${longRootDir}</span>`,
+      );
+      expect(zhDashHtml).not.toContain(`<code>${longRootDir}</code>`);
+      expect(zhDashHtml).toContain('<td><span class="muted">—</span></td>');
 
-    // 4. /device renders in Chinese automatically
-    const zhDeviceRes = await jar.fetch("/device");
-    expect(zhDeviceRes.status).toBe(200);
-    const zhDeviceHtml = await zhDeviceRes.text();
-    assertStrictCspAndNoInlineScript(zhDeviceRes, zhDeviceHtml);
-    assertHeaderAndFooterLayout(zhDeviceHtml);
-    expect(zhDeviceHtml).toContain("<h1>绑定本地设备</h1>");
+      expect(zhDashHtml).not.toContain("审批模式与 AI 自动审查");
+      expect(zhDashHtml).not.toContain("近期审计日志");
+      expect(zhDashHtml).toContain('<script src="/assets/dashboard.js" defer></script>');
 
-    // 5. Switch back to English via ?lang=en across all 3 dashboard pages
-    const enDashRes = await jar.fetch("/dashboard?lang=en");
-    expect(enDashRes.status).toBe(200);
-    const enDashHtml = await enDashRes.text();
-    assertStrictCspAndNoInlineScript(enDashRes, enDashHtml);
-    assertHeaderAndFooterLayout(enDashHtml);
-    expect(enDashHtml).toContain('<html lang="en">');
-    expect(enDashHtml).toContain("Tether Console");
-    expect(enDashHtml).toContain("Quick Connect (Click to Copy)");
-    expect(enDashHtml).toContain("Linked Machines (1)");
+      // 2. /dashboard/guide (Setup Guide) inherits zh cookie and provides copy boxes for MCP, login, up, service
+      const zhGuideRes = await jar.fetch("/dashboard/guide");
+      expect(zhGuideRes.status).toBe(200);
+      const zhGuideHtml = await zhGuideRes.text();
+      assertStrictCspAndNoInlineScript(zhGuideRes, zhGuideHtml);
+      assertHeaderAndFooterLayout(zhGuideHtml);
+      expect(zhGuideHtml).toContain('<html lang="zh-CN">');
+      expect(zhGuideHtml).toContain('href="/dashboard/guide" aria-current="page"');
+      expect(zhGuideHtml).toContain("Tether 使用教程");
+      expect(zhGuideHtml).toContain(`data-copy-text="${TEST_ORIGIN}/mcp"`);
+      expect(zhGuideHtml).toContain(`data-copy-text="tether login --gateway ${TEST_ORIGIN}"`);
+      expect(zhGuideHtml).toContain('data-copy-text="tether up --dir ./your-project"');
+      expect(zhGuideHtml).toContain('data-copy-text="tether service install --dir ./your-project"');
 
-    const enGuideRes = await jar.fetch("/dashboard/guide");
-    expect(enGuideRes.status).toBe(200);
-    const enGuideHtml = await enGuideRes.text();
-    assertStrictCspAndNoInlineScript(enGuideRes, enGuideHtml);
-    assertHeaderAndFooterLayout(enGuideHtml);
-    expect(enGuideHtml).toContain("Tether Setup Guide");
-    expect(enGuideHtml).toContain("Add MCP Endpoint in Gemini");
+      // 3. /dashboard/settings (Personal Settings) inherits zh cookie and shows Approval & AI Reviewer form
+      const zhSettingsRes = await jar.fetch("/dashboard/settings");
+      expect(zhSettingsRes.status).toBe(200);
+      const zhSettingsHtml = await zhSettingsRes.text();
+      assertStrictCspAndNoInlineScript(zhSettingsRes, zhSettingsHtml);
+      assertHeaderAndFooterLayout(zhSettingsHtml);
+      expect(zhSettingsHtml).toContain('<html lang="zh-CN">');
+      expect(zhSettingsHtml).toContain('href="/dashboard/settings" aria-current="page"');
+      expect(zhSettingsHtml).toContain("审批模式与 AI 自动审查");
+      expect(zhSettingsHtml).toContain("隐私与零持久化保证");
+      expect(zhSettingsHtml).not.toContain("近期审计日志");
 
-    const enSettingsRes = await jar.fetch("/dashboard/settings");
-    expect(enSettingsRes.status).toBe(200);
-    const enSettingsHtml = await enSettingsRes.text();
-    assertStrictCspAndNoInlineScript(enSettingsRes, enSettingsHtml);
-    assertHeaderAndFooterLayout(enSettingsHtml);
-    expect(enSettingsHtml).toContain("Approval &amp; AI Auto-Reviewer");
-    expect(enSettingsHtml).toContain("Privacy &amp; Zero-Persistence Guarantee");
+      // 4. /device renders in Chinese automatically
+      const zhDeviceRes = await jar.fetch("/device");
+      expect(zhDeviceRes.status).toBe(200);
+      const zhDeviceHtml = await zhDeviceRes.text();
+      assertStrictCspAndNoInlineScript(zhDeviceRes, zhDeviceHtml);
+      assertHeaderAndFooterLayout(zhDeviceHtml);
+      expect(zhDeviceHtml).toContain("<h1>绑定本地设备</h1>");
 
-    // 6. Verify dashboard.js supports clipboard API + execCommand fallback + Copied / 已复制 feedback
-    const dashJsRes = await exports.default.fetch(`${TEST_ORIGIN}/assets/dashboard.js`);
-    expect(dashJsRes.status).toBe(200);
-    const dashJs = await dashJsRes.text();
-    expect(dashJs).toContain("navigator.clipboard.writeText");
-    expect(dashJs).toContain("execCommand('copy')");
-    expect(dashJs).toContain("data-copy-box");
-    expect(dashJs).toContain("copy-text");
-    expect(dashJs).toContain("已复制");
-    expect(dashJs).toContain("Copied");
+      // 5. Switch back to English via ?lang=en across all 3 dashboard pages
+      const enDashRes = await jar.fetch("/dashboard?lang=en");
+      expect(enDashRes.status).toBe(200);
+      const enDashHtml = await enDashRes.text();
+      assertStrictCspAndNoInlineScript(enDashRes, enDashHtml);
+      assertHeaderAndFooterLayout(enDashHtml);
+      expect(enDashHtml).toContain('<html lang="en">');
+      expect(enDashHtml).toContain("Tether Console");
+      expect(enDashHtml).toContain("Quick Connect (Click to Copy)");
+      expect(enDashHtml).toContain("Linked Machines (2)");
+      expect(enDashHtml).not.toContain("Copy device ID");
+      expect(enDashHtml).not.toContain("copy-chip");
+      expect(enDashHtml).toContain(
+        `<span class="device-path" title="${longRootDir}">${longRootDir}</span>`,
+      );
+      expect(enDashHtml).not.toContain(`<code>${longRootDir}</code>`);
+
+      const enGuideRes = await jar.fetch("/dashboard/guide");
+      expect(enGuideRes.status).toBe(200);
+      const enGuideHtml = await enGuideRes.text();
+      assertStrictCspAndNoInlineScript(enGuideRes, enGuideHtml);
+      assertHeaderAndFooterLayout(enGuideHtml);
+      expect(enGuideHtml).toContain("Tether Setup Guide");
+      expect(enGuideHtml).toContain("Add MCP Endpoint in Gemini");
+
+      const enSettingsRes = await jar.fetch("/dashboard/settings");
+      expect(enSettingsRes.status).toBe(200);
+      const enSettingsHtml = await enSettingsRes.text();
+      assertStrictCspAndNoInlineScript(enSettingsRes, enSettingsHtml);
+      assertHeaderAndFooterLayout(enSettingsHtml);
+      expect(enSettingsHtml).toContain("Approval &amp; AI Auto-Reviewer");
+      expect(enSettingsHtml).toContain("Privacy &amp; Zero-Persistence Guarantee");
+
+      // 6. Verify dashboard.js supports clipboard API + execCommand fallback + Copied / 已复制 feedback
+      const dashJsRes = await exports.default.fetch(`${TEST_ORIGIN}/assets/dashboard.js`);
+      expect(dashJsRes.status).toBe(200);
+      const dashJs = await dashJsRes.text();
+      expect(dashJs).toContain("navigator.clipboard.writeText");
+      expect(dashJs).toContain("execCommand('copy')");
+      expect(dashJs).toContain("data-copy-box");
+      expect(dashJs).toContain("copy-text");
+      expect(dashJs).toContain("已复制");
+      expect(dashJs).toContain("Copied");
+    } finally {
+      agent.ws.close();
+    }
   });
 });

@@ -614,6 +614,7 @@ textarea { resize: vertical; min-height: 76px; }
   border-radius: 999px;
   font-size: 0.76rem;
   font-weight: 600;
+  white-space: nowrap;
 }
 .badge-ok { background: rgba(34,197,94,.15); color: var(--ok); }
 .badge-off { background: rgba(154,164,184,.15); color: var(--muted); }
@@ -630,7 +631,8 @@ textarea { resize: vertical; min-height: 76px; }
 .alert-err { background: rgba(239,68,68,.1); border-color: rgba(239,68,68,.35); color: #fca5a5; }
 .alert-ok { background: rgba(34,197,94,.1); border-color: rgba(34,197,94,.35); color: #86efac; }
 table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
-th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+th, td { text-align: left; vertical-align: middle; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+tbody tr:last-child td { border-bottom: 0; }
 th { color: var(--muted); font-weight: 500; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.03em; }
 .code-big {
   font-size: 1.8rem;
@@ -777,22 +779,23 @@ a.stat-pill:hover { border-color: rgba(79, 140, 255, 0.5); color: var(--text); }
   border-color: rgba(34, 197, 94, 0.55);
   color: #86efac;
 }
-.copy-chip {
+.device-name {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  margin-top: 3px;
-  padding: 2px 7px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: #0d1017;
-  color: var(--muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.76rem;
-  cursor: pointer;
+  flex-wrap: wrap;
+  gap: 6px;
 }
-.copy-chip:hover { border-color: rgba(79, 140, 255, 0.55); color: var(--text); }
-.copy-chip.is-copied { border-color: rgba(34, 197, 94, 0.6); color: #86efac; }
+.device-path {
+  display: block;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.83rem;
+  color: var(--muted);
+  line-height: 1.45;
+}
 .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .guide-step {
   display: flex;
@@ -834,6 +837,7 @@ a.stat-pill:hover { border-color: rgba(79, 140, 255, 0.5); color: var(--text); }
   .dash-nav { gap: 6px; }
   .dash-tab { flex: 1 1 auto; justify-content: center; padding: 8px 10px; font-size: 0.86rem; }
   .copy-field { padding: 8px; }
+  .device-path { max-width: 180px; }
 }
 `;
 
@@ -1746,20 +1750,19 @@ function renderDashboardDevicesSection(options: {
                     ? `<span class="badge badge-ok">${isZh ? "在线" : "Online"}</span>`
                     : `<span class="badge badge-off">${isZh ? "离线" : "Offline"}</span>`;
                   const defaultBadge = d.is_default
-                    ? ` <span class="badge badge-accent">${isZh ? "默认" : "Default"}</span>`
+                    ? `<span class="badge badge-accent">${isZh ? "默认" : "Default"}</span>`
                     : "";
                   const envText = [d.os, d.arch].filter(Boolean).join("/") || "—";
-                  const copyIdLabel = isZh ? "复制设备 ID" : "Copy device ID";
+                  const rootDirHtml = d.root_dir
+                    ? `<span class="device-path" title="${escapeHtml(d.root_dir)}">${escapeHtml(d.root_dir)}</span>`
+                    : `<span class="muted">—</span>`;
                   return `<tr>
                     <td>
-                      <strong>${escapeHtml(d.name)}</strong>${defaultBadge}<br />
-                      <button type="button" class="copy-chip" data-action="copy-text" data-copy-text="${escapeHtml(d.device_id)}" data-copy-label="${escapeHtml(d.device_id)}" title="${copyIdLabel}">
-                        ${COPY_ICON_SVG}<span class="copy-btn-label">${escapeHtml(d.device_id)}</span>
-                      </button>
+                      <div class="device-name"><strong>${escapeHtml(d.name)}</strong>${defaultBadge}</div>
                     </td>
                     <td>${statusBadge}</td>
                     <td>${escapeHtml(envText)}${d.agent_version ? `<br /><span class="muted">v${escapeHtml(d.agent_version)}</span>` : ""}</td>
-                    <td>${d.root_dir ? `<code>${escapeHtml(d.root_dir)}</code>` : `<span class="muted">—</span>`}</td>
+                    <td>${rootDirHtml}</td>
                     <td>
                       <div class="row">
                         ${
