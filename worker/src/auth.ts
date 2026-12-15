@@ -10,6 +10,7 @@ import {
   CSRF_COOKIE_NAME,
   generateCsrfToken,
   getAuthenticatedSession,
+  isSameOriginRequest,
   OAUTH_TXN_COOKIE_NAME,
   parseCookies,
   pkceS256Challenge,
@@ -315,8 +316,7 @@ export async function handleAuthorizePost(
   }
 
   const publicOrigin = getPublicOrigin(request, env);
-  const originHeader = request.headers.get("Origin");
-  if (originHeader && originHeader !== publicOrigin) {
+  if (!isSameOriginRequest(request, publicOrigin)) {
     return htmlResponse(renderErrorPage("Forbidden", "Cross-origin submission rejected."), 403);
   }
 

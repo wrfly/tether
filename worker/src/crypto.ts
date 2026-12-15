@@ -342,15 +342,42 @@ export async function getAuthenticatedSession(
 }
 
 /**
- * Verifies same-origin Origin header (when present) and double-submit CSRF token.
+ * Checks that a browser state-changing request originates from expectedOrigin.
+ *
+ * Accepts `Origin: null` only when the browser-controlled Fetch Metadata header
+ * `Sec-Fetch-Site` explicitly asserts `same-origin` (for example, privacy
+ * extensions or cached pages that previously sent `Referrer-Policy: no-referrer`),
+ * while still rejecting sandboxed iframes and cross-site requests.
+ */
+export function isSameOriginRequest(request: Request, expectedOrigin: string): boolean {
+  const originHeader = request.headers.get("Origin");
+  const secFetchSite = request.headers.get("Sec-Fetch-Site")?.trim().toLowerCase() ?? "";
+
+  if (originHeader) {
+    if (originHeader === expectedOrigin) {
+      return secFetchSite !== "cross-site";
+    }
+    if (originHeader === "null") {
+      return secFetchSite === "same-origin";
+    }
+    return false;
+  }
+
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Verifies same-origin Origin / Fetch Metadata headers and double-submit CSRF token.
  */
 export async function verifyCsrf(
   request: Request,
   expectedOrigin: string,
   submittedToken: string | null,
 ): Promise<boolean> {
-  const originHeader = request.headers.get("Origin");
-  if (originHeader && originHeader !== expectedOrigin) {
+  if (!isSameOriginRequest(request, expectedOrigin)) {
     return false;
   }
   const cookies = parseCookies(request);

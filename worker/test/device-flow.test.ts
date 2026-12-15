@@ -14,6 +14,7 @@ import {
   setupTestDb,
   signInWithMockGoogle,
   TEST_ORIGIN,
+  withMockedFetch,
 } from "./helpers";
 
 beforeAll(async () => {
@@ -317,5 +318,151 @@ describe("CLI Device Flow & Web Device Management Console", () => {
       },
     });
     expect(reconnectRes.status).toBe(401);
+  });
+
+  it("completes browser /device -> GitHub OAuth -> GET /device -> POST /device form flow with same-origin Referrer-Policy and CSRF checks", async () => {
+    const issueCode = async (deviceName: string): Promise<DeviceCodeResponse> => {
+      const res = await exports.default.fetch(`${TEST_ORIGIN}/api/device/code`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          device_name: deviceName,
+          os: "linux",
+          arch: "amd64",
+          agent_version: "0.1.0",
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as DeviceCodeResponse;
+    };
+
+    const issued = await issueCode("linux-workstation");
+    const jar = new CookieJar();
+
+    // 1. Unauthenticated browser opens /device?code=... -> redirects to /login?next=...
+    const unauthRes = await jar.fetch(`/device?code=${encodeURIComponent(issued.user_code)}`);
+    expect(unauthRes.status).toBe(302);
+    const loginLoc = new URL(unauthRes.headers.get("Location")!);
+    expect(loginLoc.pathname).toBe("/login");
+    expect(loginLoc.searchParams.get("next")).toBe(`/device?code=${issued.user_code}`);
+
+    // 2. /login renders GitHub sign-in link with Referrer-Policy: same-origin
+    const loginPageRes = await jar.fetch(`${loginLoc.pathname}${loginLoc.search}`);
+    expect(loginPageRes.status).toBe(200);
+    expect(loginPageRes.headers.get("Referrer-Policy")).toBe("same-origin");
+
+    // 3. Start GitHub OAuth -> 302 to github.com with tiny opaque state
+    const ghStartRes = await jar.fetch(
+      `/auth/github?next=${encodeURIComponent(`/device?code=${issued.user_code}`)}`,
+    );
+    expect(ghStartRes.status).toBe(302);
+    const ghAuthUrl = new URL(ghStartRes.headers.get("Location")!);
+    expect(ghAuthUrl.origin).toBe("https://github.com");
+    const upstreamState = ghAuthUrl.searchParams.get("state")!;
+    expect(upstreamState).toBeTruthy();
+
+    // 4. GitHub OAuth callback mints session + 64-hex CSRF cookies and redirects back to /device?code=...
+    const cbRes = await withMockedFetch(
+      (url) => {
+        if (url === "https://github.com/login/oauth/access_token") {
+          return Response.json({ access_token: "gho_mock_device_flow" });
+        }
+        if (url === "https://api.github.com/user") {
+          return Response.json({
+            id: 424242,
+            login: "gh-device-user",
+            name: "GH Device User",
+            email: "gh-device@example.com",
+            avatar_url: null,
+          });
+        }
+        return null;
+      },
+      () =>
+        jar.fetch(
+          `/oauth/callback/github?code=gh-auth-code&state=${encodeURIComponent(upstreamState)}`,
+        ),
+    );
+    expect(cbRes.status).toBe(302);
+    expect(cbRes.headers.get("Location")).toBe(`${TEST_ORIGIN}/device?code=${issued.user_code}`);
+    const csrfCookie = jar.get("tether_csrf")!;
+    expect(csrfCookie).toMatch(/^[0-9a-f]{64}$/);
+
+    // 5. GET /device?code=... returns same-origin Referrer-Policy and matching hidden csrf_token
+    const devicePageRes = await jar.fetch(`/device?code=${encodeURIComponent(issued.user_code)}`);
+    expect(devicePageRes.status).toBe(200);
+    expect(devicePageRes.headers.get("Referrer-Policy")).toBe("same-origin");
+    const html = await devicePageRes.text();
+    const csrfMatch = /name="csrf_token"\s+value="([^"]+)"/.exec(html);
+    expect(csrfMatch).not.toBeNull();
+    expect(csrfMatch![1]).toBe(csrfCookie);
+
+    const buildFormBody = (userCode: string, csrf: string) =>
+      new URLSearchParams({
+        user_code: userCode,
+        csrf_token: csrf,
+        device_name: "linux-workstation",
+        decision: "approve",
+      }).toString();
+
+    // 6. Cross-site / sandboxed iframe Origin: null (without Sec-Fetch-Site: same-origin) MUST be rejected
+    const crossSiteNullOrigin = await jar.fetch("/device", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: "null",
+        "Sec-Fetch-Site": "cross-site",
+      },
+      body: buildFormBody(issued.user_code, csrfMatch![1]),
+    });
+    expect(crossSiteNullOrigin.status).toBe(403);
+
+    const bareNullOrigin = await jar.fetch("/device", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: "null",
+      },
+      body: buildFormBody(issued.user_code, csrfMatch![1]),
+    });
+    expect(bareNullOrigin.status).toBe(403);
+
+    const evilOrigin = await jar.fetch("/device", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: "https://evil.example",
+        "Sec-Fetch-Site": "cross-site",
+      },
+      body: buildFormBody(issued.user_code, csrfMatch![1]),
+    });
+    expect(evilOrigin.status).toBe(403);
+
+    // 7. Standard browser same-origin HTML form POST succeeds
+    const formApproveRes = await jar.fetch("/device", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: TEST_ORIGIN,
+        "Sec-Fetch-Site": "same-origin",
+      },
+      body: buildFormBody(issued.user_code, csrfMatch![1]),
+    });
+    expect(formApproveRes.status).toBe(200);
+    expect(await formApproveRes.text()).toContain("Machine Approved");
+
+    // 8. Browser with privacy extension sending Origin: null + Sec-Fetch-Site: same-origin also succeeds
+    const issued2 = await issueCode("privacy-browser-box");
+    const nullSameOriginApprove = await jar.fetch("/device", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: "null",
+        "Sec-Fetch-Site": "same-origin",
+      },
+      body: buildFormBody(issued2.user_code, csrfCookie),
+    });
+    expect(nullSameOriginApprove.status).toBe(200);
+    expect(await nullSameOriginApprove.text()).toContain("Machine Approved");
   });
 });
