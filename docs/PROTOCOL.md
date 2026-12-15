@@ -517,7 +517,8 @@ All `/api/devices*`, `/api/audit`, and `/api/settings*` endpoints require a vali
 | `GET /` | Public Landing Page when unauthenticated (includes Google Site Verification meta tag & legal links); full Console when signed in | — | HTML page |
 | `GET /dashboard` | Minimal server-rendered HTML management & approval settings Console (or Sign-In page) | — | HTML page |
 | `GET /privacy` / `GET /terms` | Public unauthenticated Privacy Policy & Terms of Service pages | — | HTML page |
-| `GET /assets/logo.svg` / `GET /favicon.ico` | Public SVG brand icon | — | `image/svg+xml` |
+| `GET /assets/logo.jpg` / `GET /assets/logo.png` / `GET /favicon.ico` | Public optimized brand logo & favicon assets | — | `image/jpeg` / `image/png` / `image/x-icon` |
+| `GET /assets/site.js` / `GET /assets/dashboard.js` | Same-origin external UI scripts (bilingual toggle & console actions under strict CSP) | — | `application/javascript` |
 | `GET /api/devices` | List user's active devices merged with live online status from `UserHubDO` | — | `{ "devices": MachineInfo[] }` |
 | `PATCH /api/devices/:deviceId` | Rename machine or set as default | `{ "name"?: string, "is_default"?: boolean }` | `{ "device": MachineInfo }` |
 | `DELETE /api/devices/:deviceId` | Revoke device in D1 and disconnect active WSS in `UserHubDO` | — | `{ "revoked": true, "device_id": string }` |

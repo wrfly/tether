@@ -24,6 +24,7 @@ import {
   updateDeviceForUser,
 } from "./db";
 import { getPublicOrigin, isDevMode, logEvent, type TetherEnv } from "./env";
+import { resolvePageLocale, withLocaleCookie } from "./i18n";
 import {
   isApprovalMode,
   isValidReviewerModel,
@@ -236,21 +237,38 @@ export async function handleDevicePageGet(
     );
   }
 
+  const localeCtx = resolvePageLocale(request, env);
   const userEmail = session.email ?? session.name ?? session.userId;
   const { csrfToken, setCookieHeader } = ensureCsrfToken(request, env);
-  const headers = new Headers();
+  const headers = withLocaleCookie(localeCtx);
   if (setCookieHeader) {
     headers.append("Set-Cookie", setCookieHeader);
   }
 
   if (!rawCode) {
-    return htmlResponse(renderDeviceEntryPage({ userEmail }), 200, headers);
+    return htmlResponse(
+      renderDeviceEntryPage({
+        userEmail,
+        locale: localeCtx.locale,
+        toggleHref: localeCtx.toggleHref,
+      }),
+      200,
+      headers,
+    );
   }
 
   const normalized = normalizeUserCode(rawCode);
   if (!normalized) {
     return htmlResponse(
-      renderDeviceEntryPage({ userEmail, error: "Invalid device code format. Expected XXXX-XXXX." }),
+      renderDeviceEntryPage({
+        userEmail,
+        error:
+          localeCtx.locale === "zh"
+            ? "设备验证码格式无效，请输入 XXXX-XXXX 格式。"
+            : "Invalid device code format. Expected XXXX-XXXX.",
+        locale: localeCtx.locale,
+        toggleHref: localeCtx.toggleHref,
+      }),
       400,
       headers,
     );
@@ -262,7 +280,12 @@ export async function handleDevicePageGet(
     return htmlResponse(
       renderDeviceEntryPage({
         userEmail,
-        error: "Device code not found, expired, or already used.",
+        error:
+          localeCtx.locale === "zh"
+            ? "设备验证码不存在、已过期或已被使用。"
+            : "Device code not found, expired, or already used.",
+        locale: localeCtx.locale,
+        toggleHref: localeCtx.toggleHref,
       }),
       400,
       headers,
@@ -278,6 +301,8 @@ export async function handleDevicePageGet(
       arch: record.arch,
       agentVersion: record.agent_version,
       csrfToken,
+      locale: localeCtx.locale,
+      toggleHref: localeCtx.toggleHref,
     }),
     200,
     headers,
@@ -318,18 +343,39 @@ export async function handleDeviceDecisionPost(
     if (!csrfToken) csrfToken = String(form.get("csrf_token") ?? "");
   }
 
+  const localeCtx = resolvePageLocale(request, env);
   const csrfOk = await verifyCsrf(request, publicOrigin, csrfToken);
   if (!csrfOk) {
-    return htmlResponse(renderErrorPage("Invalid CSRF Token", "CSRF verification failed."), 403);
+    return htmlResponse(
+      renderErrorPage(
+        localeCtx.locale === "zh" ? "CSRF 校验失败" : "Invalid CSRF Token",
+        localeCtx.locale === "zh" ? "CSRF 安全校验未通过，请重试。" : "CSRF verification failed.",
+        { locale: localeCtx.locale, toggleHref: localeCtx.toggleHref },
+      ),
+      403,
+    );
   }
 
   if (decision !== "approve" && decision !== "deny") {
-    return htmlResponse(renderErrorPage("Invalid Decision", "Expected approve or deny."), 400);
+    return htmlResponse(
+      renderErrorPage(
+        localeCtx.locale === "zh" ? "无效的操作" : "Invalid Decision",
+        localeCtx.locale === "zh" ? "期望 approve 或 deny。" : "Expected approve or deny.",
+        { locale: localeCtx.locale, toggleHref: localeCtx.toggleHref },
+      ),
+      400,
+    );
   }
 
   if (deviceName && deviceName.length > MAX_DEVICE_NAME_LENGTH) {
     return htmlResponse(
-      renderErrorPage("Invalid Machine Name", "Machine name must be at most 64 characters."),
+      renderErrorPage(
+        localeCtx.locale === "zh" ? "设备名称无效" : "Invalid Machine Name",
+        localeCtx.locale === "zh"
+          ? "设备名称长度不能超过 64 个字符。"
+          : "Machine name must be at most 64 characters.",
+        { locale: localeCtx.locale, toggleHref: localeCtx.toggleHref },
+      ),
       400,
     );
   }
@@ -344,8 +390,11 @@ export async function handleDeviceDecisionPost(
   if (!updated) {
     return htmlResponse(
       renderErrorPage(
-        "Code Unavailable",
-        "This device code is invalid, expired, or has already been processed.",
+        localeCtx.locale === "zh" ? "验证码不可用" : "Code Unavailable",
+        localeCtx.locale === "zh"
+          ? "该设备验证码无效、已过期或已被处理。"
+          : "This device code is invalid, expired, or has already been processed.",
+        { locale: localeCtx.locale, toggleHref: localeCtx.toggleHref },
       ),
       400,
     );
@@ -369,6 +418,8 @@ export async function handleDeviceDecisionPost(
     renderDeviceResultPage({
       approved: decision === "approve",
       deviceName: finalName,
+      locale: localeCtx.locale,
+      toggleHref: localeCtx.toggleHref,
     }),
   );
 }
@@ -414,10 +465,15 @@ export async function handleHomeGet(
 ): Promise<Response> {
   const session = await getAuthenticatedSession(request, env);
   if (!session) {
+    const localeCtx = resolvePageLocale(request, env);
     return htmlResponse(
       renderLandingPage({
         publicOrigin: getPublicOrigin(request, env),
+        locale: localeCtx.locale,
+        toggleHref: localeCtx.toggleHref,
       }),
+      200,
+      withLocaleCookie(localeCtx),
     );
   }
   return renderAuthenticatedDashboardResponse(request, env, session);
@@ -427,10 +483,15 @@ export async function handleHomeGet(
  * GET /privacy — Public Privacy Policy page (no authentication required).
  */
 export function handlePrivacyGet(request: Request, env: TetherEnv): Response {
+  const localeCtx = resolvePageLocale(request, env);
   return htmlResponse(
     renderPrivacyPage({
       publicOrigin: getPublicOrigin(request, env),
+      locale: localeCtx.locale,
+      toggleHref: localeCtx.toggleHref,
     }),
+    200,
+    withLocaleCookie(localeCtx),
   );
 }
 
@@ -438,10 +499,15 @@ export function handlePrivacyGet(request: Request, env: TetherEnv): Response {
  * GET /terms — Public Terms of Service page (no authentication required).
  */
 export function handleTermsGet(request: Request, env: TetherEnv): Response {
+  const localeCtx = resolvePageLocale(request, env);
   return htmlResponse(
     renderTermsPage({
       publicOrigin: getPublicOrigin(request, env),
+      locale: localeCtx.locale,
+      toggleHref: localeCtx.toggleHref,
     }),
+    200,
+    withLocaleCookie(localeCtx),
   );
 }
 
@@ -450,8 +516,9 @@ async function renderAuthenticatedDashboardResponse(
   env: TetherEnv,
   session: { userId: string; email: string | null; name: string | null },
 ): Promise<Response> {
+  const localeCtx = resolvePageLocale(request, env);
   const { csrfToken, setCookieHeader } = ensureCsrfToken(request, env);
-  const headers = new Headers();
+  const headers = withLocaleCookie(localeCtx);
   if (setCookieHeader) {
     headers.append("Set-Cookie", setCookieHeader);
   }
@@ -472,6 +539,8 @@ async function renderAuthenticatedDashboardResponse(
       devices,
       audits,
       settings,
+      locale: localeCtx.locale,
+      toggleHref: localeCtx.toggleHref,
     }),
     200,
     headers,
@@ -487,13 +556,18 @@ export async function handleDashboardGet(
 ): Promise<Response> {
   const session = await getAuthenticatedSession(request, env);
   if (!session) {
+    const localeCtx = resolvePageLocale(request, env);
     return htmlResponse(
       renderSignInPage({
         next: "/dashboard",
         googleEnabled: isGoogleConfigured(env),
         githubEnabled: isGitHubConfigured(env),
         devMode: isDevMode(env),
+        locale: localeCtx.locale,
+        toggleHref: localeCtx.toggleHref,
       }),
+      200,
+      withLocaleCookie(localeCtx),
     );
   }
 

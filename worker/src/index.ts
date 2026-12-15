@@ -30,8 +30,9 @@ import {
 } from "./device-api";
 import { getPublicOrigin, isLoopbackHostname, logEvent, type TetherEnv } from "./env";
 import { mcpApiHandler } from "./mcp";
+import { faviconIcoResponse, logoJpgResponse, logoPngResponse } from "./logo-asset";
 import { MCP_TOOLS, PROTOCOL_VERSION } from "./protocol";
-import { dashboardScriptResponse, logoSvgResponse } from "./ui";
+import { dashboardScriptResponse, siteScriptResponse } from "./ui";
 
 export { UserHubDO } from "./user-hub";
 export type {
@@ -140,12 +141,24 @@ const controlPlaneHandler: ExportedHandler<TetherEnv> & {
       }
 
       // Same-origin static assets (no inline scripts allowed by CSP)
+      if (pathname === "/assets/site.js" && method === "GET") {
+        return siteScriptResponse();
+      }
+
       if (pathname === "/assets/dashboard.js" && method === "GET") {
         return dashboardScriptResponse();
       }
 
-      if ((pathname === "/assets/logo.svg" || pathname === "/favicon.ico") && method === "GET") {
-        return logoSvgResponse();
+      if (pathname === "/assets/logo.jpg" && method === "GET") {
+        return logoJpgResponse();
+      }
+
+      if (pathname === "/assets/logo.png" && method === "GET") {
+        return logoPngResponse();
+      }
+
+      if (pathname === "/favicon.ico" && method === "GET") {
+        return faviconIcoResponse();
       }
 
       // Public landing & legal/compliance pages (unauthenticated 200 OK)

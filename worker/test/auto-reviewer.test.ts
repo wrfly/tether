@@ -884,7 +884,7 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     expect(jsText).toContain("/api/settings/test-reviewer");
   });
 
-  it("serves public unauthenticated Landing Page (/), Privacy Policy (/privacy), Terms (/terms), and SVG logo with strict CSP and google-site-verification", async () => {
+  it("serves public unauthenticated Landing Page (/), Privacy Policy (/privacy), Terms (/terms), and brand icon assets with strict CSP and google-site-verification", async () => {
     // 1. Unauthenticated GET / -> 200 OK public landing page (NOT behind a login wall or 302)
     const homeRes = await exports.default.fetch(`${TEST_ORIGIN}/`, { redirect: "manual" });
     expect(homeRes.status).toBe(200);
@@ -934,13 +934,25 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     expect(termsHtml).not.toMatch(/\bonclick=/i);
     expect(termsHtml).not.toMatch(/<script(?:\s[^>]*)?>\s*[^<\s]/i);
 
-    // 4. SVG icon / favicon
-    for (const assetPath of ["/assets/logo.svg", "/favicon.ico"]) {
-      const iconRes = await exports.default.fetch(`${TEST_ORIGIN}${assetPath}`);
-      expect(iconRes.status).toBe(200);
-      expect(iconRes.headers.get("Content-Type")).toContain("image/svg+xml");
-      expect(await iconRes.text()).toContain("<svg");
-    }
+    // 4. Optimized raster brand icons & favicon
+    const jpgRes = await exports.default.fetch(`${TEST_ORIGIN}/assets/logo.jpg`);
+    expect(jpgRes.status).toBe(200);
+    expect(jpgRes.headers.get("Content-Type")).toBe("image/jpeg");
+    expect(jpgRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    const jpgBytes = new Uint8Array(await jpgRes.arrayBuffer());
+    expect(Array.from(jpgBytes.slice(0, 3))).toEqual([0xff, 0xd8, 0xff]);
+
+    const pngRes = await exports.default.fetch(`${TEST_ORIGIN}/assets/logo.png`);
+    expect(pngRes.status).toBe(200);
+    expect(pngRes.headers.get("Content-Type")).toBe("image/png");
+    const pngBytes = new Uint8Array(await pngRes.arrayBuffer());
+    expect(Array.from(pngBytes.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+
+    const icoRes = await exports.default.fetch(`${TEST_ORIGIN}/favicon.ico`);
+    expect(icoRes.status).toBe(200);
+    expect(icoRes.headers.get("Content-Type")).toBe("image/x-icon");
+    const icoBytes = new Uint8Array(await icoRes.arrayBuffer());
+    expect(Array.from(icoBytes.slice(0, 4))).toEqual([0x00, 0x00, 0x01, 0x00]);
   });
 
   it("handles Gemini 2.5 thinking budget (maxOutputTokens=2048, finishReason=MAX_TOKENS/SAFETY), blocks oversized middle-truncation bypasses, escapes XML delimiters, and rejects non-ASCII keys", async () => {

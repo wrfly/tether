@@ -37,6 +37,7 @@ import {
   type OAuthUserProps,
   type TetherEnv,
 } from "./env";
+import { resolvePageLocale, withLocaleCookie } from "./i18n";
 import { MAX_OAUTH_STATE_BYTES } from "./protocol";
 import {
   htmlResponse,
@@ -204,7 +205,10 @@ export async function handleAuthorizeGet(
     expirationTtl: OAUTH_TXN_TTL_SECONDS,
   });
 
-  const headers = new Headers();
+  const localeCtx = resolvePageLocale(request, env, {
+    overrideTogglePath: `/authorize/consent?txn=${encodeURIComponent(txnId)}`,
+  });
+  const headers = withLocaleCookie(localeCtx);
   headers.append("Set-Cookie", buildOAuthTxnCookie(txnId, request, env));
 
   const session = await getAuthenticatedSession(request, env);
@@ -219,6 +223,8 @@ export async function handleAuthorizeGet(
         userEmail: session.email ?? session.name ?? session.userId,
         txnId,
         csrfToken,
+        locale: localeCtx.locale,
+        toggleHref: localeCtx.toggleHref,
       }),
       200,
       headers,
@@ -228,12 +234,17 @@ export async function handleAuthorizeGet(
 
   return htmlResponse(
     renderSignInPage({
-      heading: "Sign in to authorize Tether",
-      subtitle: `Sign in to connect "${storedTxn.clientName}" to your Tether machines.`,
+      heading: localeCtx.locale === "zh" ? "登录以授权 Tether" : "Sign in to authorize Tether",
+      subtitle:
+        localeCtx.locale === "zh"
+          ? `登录后可将「${storedTxn.clientName}」连接到你的 Tether 设备。`
+          : `Sign in to connect "${storedTxn.clientName}" to your Tether machines.`,
       txnId,
       googleEnabled: isGoogleConfigured(env),
       githubEnabled: isGitHubConfigured(env),
       devMode: isDevMode(env),
+      locale: localeCtx.locale,
+      toggleHref: localeCtx.toggleHref,
     }),
     200,
     headers,
@@ -247,23 +258,36 @@ export async function handleAuthorizeConsentGet(
   request: Request,
   env: TetherEnv,
 ): Promise<Response> {
+  const localeCtx = resolvePageLocale(request, env);
+  const localeHeaders = withLocaleCookie(localeCtx);
   const url = new URL(request.url);
   const txnId = url.searchParams.get("txn")?.trim() ?? "";
   if (!txnId) {
-    return htmlResponse(renderErrorPage("Missing Transaction", "Missing authorization transaction."), 400);
+    return htmlResponse(
+      renderErrorPage(
+        localeCtx.locale === "zh" ? "缺少授权事务" : "Missing Transaction",
+        localeCtx.locale === "zh" ? "缺少 OAuth 授权事务参数。" : "Missing authorization transaction.",
+        { locale: localeCtx.locale, toggleHref: localeCtx.toggleHref },
+      ),
+      400,
+      localeHeaders,
+    );
   }
 
   const session = await getAuthenticatedSession(request, env);
   if (!session) {
     return htmlResponse(
       renderSignInPage({
-        heading: "Sign in to continue",
+        heading: localeCtx.locale === "zh" ? "登录以继续" : "Sign in to continue",
         txnId,
         googleEnabled: isGoogleConfigured(env),
         githubEnabled: isGitHubConfigured(env),
         devMode: isDevMode(env),
+        locale: localeCtx.locale,
+        toggleHref: localeCtx.toggleHref,
       }),
       200,
+      localeHeaders,
     );
   }
 
@@ -271,16 +295,30 @@ export async function handleAuthorizeConsentGet(
   const cookieTxn = cookies[OAUTH_TXN_COOKIE_NAME] ?? "";
   if (!cookieTxn || !(await timingSafeEqualStrings(cookieTxn, txnId))) {
     return htmlResponse(
-      renderErrorPage("Session Mismatch", "Authorization transaction cookie mismatch or expired."),
+      renderErrorPage(
+        localeCtx.locale === "zh" ? "会话不匹配" : "Session Mismatch",
+        localeCtx.locale === "zh"
+          ? "授权事务 Cookie 不匹配或已过期。"
+          : "Authorization transaction cookie mismatch or expired.",
+        { locale: localeCtx.locale, toggleHref: localeCtx.toggleHref },
+      ),
       400,
+      localeHeaders,
     );
   }
 
   const storedTxn = await env.OAUTH_KV.get<StoredOAuthTransaction>(`oauth_txn:${txnId}`, "json");
   if (!storedTxn) {
     return htmlResponse(
-      renderErrorPage("Transaction Expired", "This authorization request has expired. Please start again."),
+      renderErrorPage(
+        localeCtx.locale === "zh" ? "授权请求已过期" : "Transaction Expired",
+        localeCtx.locale === "zh"
+          ? "此授权请求已过期，请重新发起。"
+          : "This authorization request has expired. Please start again.",
+        { locale: localeCtx.locale, toggleHref: localeCtx.toggleHref },
+      ),
       400,
+      localeHeaders,
     );
   }
 
@@ -297,9 +335,11 @@ export async function handleAuthorizeConsentGet(
       userEmail: session.email ?? session.name ?? session.userId,
       txnId,
       csrfToken: storedTxn.csrfToken,
+      locale: localeCtx.locale,
+      toggleHref: localeCtx.toggleHref,
     }),
     200,
-    undefined,
+    localeHeaders,
     { allowCrossOriginFormRedirect: true },
   );
 }
@@ -423,13 +463,18 @@ export async function handleLoginPage(
   if (session) {
     return Response.redirect(new URL(next, getPublicOrigin(request, env)).toString(), 302);
   }
+  const localeCtx = resolvePageLocale(request, env);
   return htmlResponse(
     renderSignInPage({
       next,
       googleEnabled: isGoogleConfigured(env),
       githubEnabled: isGitHubConfigured(env),
       devMode: isDevMode(env),
+      locale: localeCtx.locale,
+      toggleHref: localeCtx.toggleHref,
     }),
+    200,
+    withLocaleCookie(localeCtx),
   );
 }
 
@@ -766,15 +811,20 @@ export async function handleDevLogin(
 
   if (request.method === "GET") {
     const url = new URL(request.url);
+    const localeCtx = resolvePageLocale(request, env);
     return htmlResponse(
       renderSignInPage({
-        heading: "Local Dev Sign-In",
+        heading: localeCtx.locale === "zh" ? "本地开发登录" : "Local Dev Sign-In",
         txnId: url.searchParams.get("txn")?.trim() || undefined,
         next: sanitizeNextPath(url.searchParams.get("next"), "/dashboard"),
         googleEnabled: isGoogleConfigured(env),
         githubEnabled: isGitHubConfigured(env),
         devMode: true,
+        locale: localeCtx.locale,
+        toggleHref: localeCtx.toggleHref,
       }),
+      200,
+      withLocaleCookie(localeCtx),
     );
   }
 
