@@ -21,8 +21,12 @@ import (
 	"github.com/wrfly/tether/agent/internal/tools"
 )
 
-// Version is overridden at release build time via -ldflags "-X main.Version=...".
-var Version = "0.1.0-dev"
+// Version and Commit are overridden at release build time via -ldflags
+// "-X main.Version=... -X main.Commit=...".
+var (
+	Version = "0.1.0-dev"
+	Commit  = ""
+)
 
 func exitCodeForError(err error) int {
 	if err == nil {
@@ -49,8 +53,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 	switch args[0] {
 	case "version":
-		fmt.Fprintf(stdout, "tether %s (protocol v%d, %s/%s, %s)\n",
-			Version, protocol.ProtocolVersion, runtime.GOOS, runtime.GOARCH, runtime.Version())
+		if Commit != "" {
+			fmt.Fprintf(stdout, "tether %s (commit %s, protocol v%d, %s/%s, %s)\n",
+				Version, Commit, protocol.ProtocolVersion, runtime.GOOS, runtime.GOARCH, runtime.Version())
+		} else {
+			fmt.Fprintf(stdout, "tether %s (protocol v%d, %s/%s, %s)\n",
+				Version, protocol.ProtocolVersion, runtime.GOOS, runtime.GOARCH, runtime.Version())
+		}
 		return nil
 	case "login":
 		return runLogin(args[1:], stdout, stderr)

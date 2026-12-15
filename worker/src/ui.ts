@@ -14,6 +14,71 @@ export const GOOGLE_SITE_VERIFICATION_TOKEN =
   "ZKQyHAkrF_0ZcPeu7XbfVpUAxxFo9QcTbVHdE-lSDxA";
 export const CONTACT_EMAIL = "root@kfd.me";
 export const GITHUB_REPO_URL = "https://github.com/wrfly/tether";
+export const LATEST_RELEASE_VERSION = "0.1.0";
+export const LATEST_RELEASE_TAG = `v${LATEST_RELEASE_VERSION}`;
+export const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases`;
+export const GITHUB_LATEST_RELEASE_URL = `${GITHUB_RELEASES_URL}/tag/${LATEST_RELEASE_TAG}`;
+export const GITHUB_RELEASE_DOWNLOAD_BASE = `${GITHUB_RELEASES_URL}/download/${LATEST_RELEASE_TAG}`;
+export const RELEASE_CHECKSUMS_URL = `${GITHUB_RELEASE_DOWNLOAD_BASE}/SHA256SUMS`;
+
+export interface ReleasePlatformAsset {
+  id: string;
+  os: "darwin" | "linux";
+  arch: "arm64" | "amd64";
+  titleEn: string;
+  titleZh: string;
+  subtitleEn: string;
+  subtitleZh: string;
+  filename: string;
+  downloadUrl: string;
+}
+
+export const RELEASE_ASSETS: readonly ReleasePlatformAsset[] = [
+  {
+    id: "darwin-arm64",
+    os: "darwin",
+    arch: "arm64",
+    titleEn: "macOS (Apple Silicon)",
+    titleZh: "macOS（Apple Silicon）",
+    subtitleEn: "M1 / M2 / M3 / M4 Macs · darwin/arm64",
+    subtitleZh: "M1 / M2 / M3 / M4 芯片 · darwin/arm64",
+    filename: `tether_${LATEST_RELEASE_VERSION}_darwin_arm64.tar.gz`,
+    downloadUrl: `${GITHUB_RELEASE_DOWNLOAD_BASE}/tether_${LATEST_RELEASE_VERSION}_darwin_arm64.tar.gz`,
+  },
+  {
+    id: "darwin-amd64",
+    os: "darwin",
+    arch: "amd64",
+    titleEn: "macOS (Intel)",
+    titleZh: "macOS（Intel）",
+    subtitleEn: "Intel x86_64 Macs · darwin/amd64",
+    subtitleZh: "Intel x86_64 Mac · darwin/amd64",
+    filename: `tether_${LATEST_RELEASE_VERSION}_darwin_amd64.tar.gz`,
+    downloadUrl: `${GITHUB_RELEASE_DOWNLOAD_BASE}/tether_${LATEST_RELEASE_VERSION}_darwin_amd64.tar.gz`,
+  },
+  {
+    id: "linux-amd64",
+    os: "linux",
+    arch: "amd64",
+    titleEn: "Linux (x86_64)",
+    titleZh: "Linux（x86_64）",
+    subtitleEn: "Desktops, servers & WSL2 · linux/amd64",
+    subtitleZh: "桌面、服务器与 WSL2 · linux/amd64",
+    filename: `tether_${LATEST_RELEASE_VERSION}_linux_amd64.tar.gz`,
+    downloadUrl: `${GITHUB_RELEASE_DOWNLOAD_BASE}/tether_${LATEST_RELEASE_VERSION}_linux_amd64.tar.gz`,
+  },
+  {
+    id: "linux-arm64",
+    os: "linux",
+    arch: "arm64",
+    titleEn: "Linux (ARM64)",
+    titleZh: "Linux（ARM64）",
+    subtitleEn: "ARM servers, Raspberry Pi & WSL2 · linux/arm64",
+    subtitleZh: "ARM 服务器、树莓派与 WSL2 · linux/arm64",
+    filename: `tether_${LATEST_RELEASE_VERSION}_linux_arm64.tar.gz`,
+    downloadUrl: `${GITHUB_RELEASE_DOWNLOAD_BASE}/tether_${LATEST_RELEASE_VERSION}_linux_arm64.tar.gz`,
+  },
+];
 
 export interface PageLocaleOptions {
   locale?: Locale;
@@ -981,6 +1046,40 @@ a.stat-pill:hover { border-color: rgba(79, 140, 255, 0.5); color: var(--text); }
   font-size: 0.9rem;
   margin: -4px 0 16px;
 }
+.release-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.release-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  background: #0d1017;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+}
+.release-card:hover {
+  border-color: rgba(79, 140, 255, 0.55);
+}
+.release-card-title {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--text);
+  margin: 0 0 4px;
+}
+.release-card-sub {
+  font-size: 0.84rem;
+  color: var(--muted);
+  margin: 0 0 8px;
+}
+.release-filename {
+  display: inline-block;
+  font-size: 0.8rem;
+  word-break: break-all;
+}
 @media (max-width: 640px) {
   .container { padding: 18px 14px 28px; }
   .card { padding: 18px 16px; }
@@ -989,6 +1088,7 @@ a.stat-pill:hover { border-color: rgba(79, 140, 255, 0.5); color: var(--text); }
   .copy-stack { gap: 14px; }
   .copy-field { padding: 8px; }
   .device-path { max-width: 180px; }
+  .release-grid { grid-template-columns: 1fr; }
 }
 `;
 
@@ -1033,6 +1133,7 @@ function renderSiteHeader(options: {
   brandTitle?: string;
   brandSubtitle?: string;
   extraActionsHtml?: string;
+  activeNav?: "releases";
 }): string {
   const isZh = options.locale === "zh";
   const otherLocale: Locale = isZh ? "en" : "zh";
@@ -1041,6 +1142,7 @@ function renderSiteHeader(options: {
   const subtitleHtml = options.brandSubtitle
     ? `<span class="brand-sub">${escapeHtml(options.brandSubtitle)}</span>`
     : "";
+  const isReleasesActive = options.activeNav === "releases";
 
   return `<header class="site-header">
     <a class="brand" href="/">
@@ -1051,6 +1153,7 @@ function renderSiteHeader(options: {
       </span>
     </a>
     <nav class="header-actions" aria-label="${isZh ? "顶部导航" : "Top navigation"}">
+      <a class="btn btn-sm${isReleasesActive ? " btn-primary" : ""}" href="/releases"${isReleasesActive ? ' aria-current="page"' : ""}>${isZh ? "下载安装" : "Releases"}</a>
       <a class="btn btn-sm btn-icon" href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer" aria-label="GitHub">
         ${GITHUB_ICON_SVG}
         <span>GitHub</span>
@@ -1075,6 +1178,7 @@ function renderSiteFooter(locale: Locale = "en"): string {
     <span>&copy; ${year} Tether &middot; ${isZh ? "联系邮箱：" : "Contact: "}<a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a></span>
     <div class="row">
       <a href="/">${isZh ? "首页" : "Home"}</a>
+      <a href="/releases">${isZh ? "下载安装" : "Releases"}</a>
       <a href="/privacy">${isZh ? "隐私政策" : "Privacy Policy"}</a>
       <a href="/terms">${isZh ? "用户协议" : "Terms of Service"}</a>
     </div>
@@ -1108,6 +1212,7 @@ export function renderLandingPage(
         </p>
         <div class="row" style="margin-top: 18px;">
           <a class="btn btn-primary" href="/login">登录 / 进入控制台</a>
+          <a class="btn" href="/releases">下载安装 CLI（${LATEST_RELEASE_TAG}）</a>
           <a class="btn btn-icon" href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">${GITHUB_ICON_SVG}<span>查看 GitHub 仓库</span></a>
         </div>
       </div>
@@ -1116,21 +1221,21 @@ export function renderLandingPage(
         <h2>3 步快速开始</h2>
         <div class="grid-3">
           <div>
-            <h3><span class="step-num">1</span>添加 MCP 端点</h3>
+            <h3><span class="step-num">1</span>一键安装 CLI</h3>
             <p style="margin-bottom:0;">
-              在 Gemini 中添加 <code>${origin}/mcp</code> 作为 MCP 服务器，并通过 OAuth 2.1（PKCE）完成授权。
+              在 macOS 或 Linux 运行 <code>curl -fsSL ${origin}/install.sh | sh</code>，或前往 <a href="/releases" style="color:var(--accent);">下载安装页</a> 获取预编译二进制（Windows 建议使用 WSL2）。
             </p>
           </div>
           <div>
-            <h3><span class="step-num">2</span>绑定本地设备</h3>
+            <h3><span class="step-num">2</span>绑定设备并启动</h3>
             <p style="margin-bottom:0;">
-              安装本地 Tether CLI 代理并执行 <code>tether login --gateway ${origin}</code>，在浏览器中确认设备绑定。
+              执行 <code>tether login</code> 完成浏览器授权，再运行 <code>tether up --dir ./your-project</code>（可重复传入多个 <code>--dir</code>）建立目录隔离的出站 WSS 隧道。
             </p>
           </div>
           <div>
-            <h3><span class="step-num">3</span>暴露工作目录</h3>
+            <h3><span class="step-num">3</span>添加 MCP 端点</h3>
             <p style="margin-bottom:0;">
-              执行 <code>tether up --dir ./your-project</code>（可重复传入多个 <code>--dir</code>），建立严格限定于授权目录内的出站 WebSocket 加密隧道。
+              在 Gemini 中添加 <code>${origin}/mcp</code> 作为自定义应用，通过 OAuth 2.1（PKCE）授权后即可跨网页端与手机 App 使用。
             </p>
           </div>
         </div>
@@ -1173,6 +1278,7 @@ export function renderLandingPage(
         </p>
         <div class="row" style="margin-top: 18px;">
           <a class="btn btn-primary" href="/login">Sign in / Open Console</a>
+          <a class="btn" href="/releases">Download CLI (${LATEST_RELEASE_TAG})</a>
           <a class="btn btn-icon" href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">${GITHUB_ICON_SVG}<span>View on GitHub</span></a>
         </div>
       </div>
@@ -1181,21 +1287,21 @@ export function renderLandingPage(
         <h2>Get Started in 3 Steps</h2>
         <div class="grid-3">
           <div>
-            <h3><span class="step-num">1</span>Add MCP Endpoint</h3>
+            <h3><span class="step-num">1</span>Install the CLI</h3>
             <p style="margin-bottom:0;">
-              Add <code>${origin}/mcp</code> as an MCP server in Gemini and authorize via OAuth 2.1 with PKCE.
+              Run <code>curl -fsSL ${origin}/install.sh | sh</code> on macOS or Linux, or grab binaries from the <a href="/releases" style="color:var(--accent);">Releases page</a> (WSL2 recommended on Windows).
             </p>
           </div>
           <div>
-            <h3><span class="step-num">2</span>Link Your Machine</h3>
+            <h3><span class="step-num">2</span>Link &amp; Start Agent</h3>
             <p style="margin-bottom:0;">
-              Install the local Tether CLI agent and run <code>tether login --gateway ${origin}</code> to approve your device in the browser.
+              Run <code>tether login</code> to authorize your device in the browser, then <code>tether up --dir ./your-project</code> (repeatable <code>--dir</code>) to open an outbound WSS tunnel.
             </p>
           </div>
           <div>
-            <h3><span class="step-num">3</span>Expose Workspaces</h3>
+            <h3><span class="step-num">3</span>Add MCP Endpoint</h3>
             <p style="margin-bottom:0;">
-              Run <code>tether up --dir ./your-project</code> (repeat <code>--dir</code> for multiple folders) to establish an outbound WebSocket tunnel scoped strictly to those directories.
+              Add <code>${origin}/mcp</code> as a custom app in Gemini and complete OAuth 2.1 (PKCE) to use your linked machines across Web and Mobile.
             </p>
           </div>
         </div>
@@ -1236,6 +1342,148 @@ export function renderLandingPage(
     {
       locale,
       extraHead: `<meta name="google-site-verification" content="${GOOGLE_SITE_VERIFICATION_TOKEN}" />`,
+    },
+  );
+}
+
+export function renderReleasesPage(
+  options: { publicOrigin: string } & PageLocaleOptions,
+): string {
+  const locale = options.locale ?? "en";
+  const isZh = locale === "zh";
+  const installCmd = `curl -fsSL ${options.publicOrigin}/install.sh | sh`;
+  const pinnedInstallCmd = `TETHER_VERSION=${LATEST_RELEASE_TAG} curl -fsSL ${options.publicOrigin}/install.sh | sh`;
+  const loginCmd = `tether login --gateway ${options.publicOrigin}`;
+  const upCmd = "tether up --dir ./your-project";
+
+  const header = renderSiteHeader({
+    locale,
+    toggleHref: options.toggleHref,
+    activeNav: "releases",
+    extraActionsHtml: `<a class="btn btn-primary btn-sm" href="/login">${isZh ? "进入控制台" : "Open Console"}</a>`,
+  });
+
+  const assetCardsHtml = RELEASE_ASSETS.map(
+    (asset) => `<div class="release-card" data-release-asset="${escapeHtml(asset.id)}">
+        <div>
+          <div class="between" style="margin-bottom: 4px;">
+            <h3 class="release-card-title">${escapeHtml(isZh ? asset.titleZh : asset.titleEn)}</h3>
+            <span class="badge badge-accent">${escapeHtml(asset.os)}/${escapeHtml(asset.arch)}</span>
+          </div>
+          <p class="release-card-sub">${escapeHtml(isZh ? asset.subtitleZh : asset.subtitleEn)}</p>
+          <code class="release-filename">${escapeHtml(asset.filename)}</code>
+        </div>
+        <div class="row">
+          <a class="btn btn-primary btn-sm" href="${escapeHtml(asset.downloadUrl)}" rel="noopener noreferrer">${isZh ? "直接下载 (.tar.gz)" : "Download (.tar.gz)"}</a>
+        </div>
+      </div>`,
+  ).join("\n      ");
+
+  const body = `<div class="container">
+      ${header}
+
+      <div class="card">
+        <div class="between" style="margin-bottom: 10px;">
+          <h1 style="font-size: 1.65rem; margin-bottom: 0;">${isZh ? "下载与安装 Tether CLI" : "Download &amp; Install Tether CLI"}</h1>
+          <span class="badge badge-ok">${isZh ? `最新版本：${LATEST_RELEASE_TAG}` : `Latest: ${LATEST_RELEASE_TAG}`}</span>
+        </div>
+        <p style="max-width: 740px;">${
+          isZh
+            ? "单文件 Go 客户端，零运行时依赖。安装脚本会自动检测你的系统与架构，严格校验 <code>SHA256SUMS</code> 后安装到 <code>~/.local/bin/tether</code>。"
+            : "Single-binary Go CLI agent with zero runtime dependencies. The installer detects your OS and CPU architecture, strictly verifies <code>SHA256SUMS</code>, and installs to <code>~/.local/bin/tether</code>."
+        }</p>
+        <div class="copy-stack">
+          ${renderCopyBox({
+            label: isZh ? "一键安装（macOS 与 Linux）" : "One-Click Install (macOS & Linux)",
+            value: installCmd,
+            locale,
+            extraHeadHtml: `<a class="copy-link" href="/install.sh" target="_blank" rel="noopener noreferrer">${isZh ? "查看 install.sh &rarr;" : "Inspect install.sh &rarr;"}</a>`,
+            hint: isZh
+              ? "支持通过 <code>TETHER_INSTALL_DIR=/usr/local/bin</code> 覆盖安装目录，或通过 <code>TETHER_VERSION</code> 指定版本。"
+              : "Override the destination with <code>TETHER_INSTALL_DIR=/usr/local/bin</code> or pin a tag with <code>TETHER_VERSION</code>.",
+            testId: "releases-install-sh",
+          })}
+          ${renderCopyBox({
+            label: isZh ? `指定版本安装（${LATEST_RELEASE_TAG}）` : `Pin Exact Release (${LATEST_RELEASE_TAG})`,
+            value: pinnedInstallCmd,
+            locale,
+            testId: "releases-install-pinned",
+          })}
+        </div>
+        <div class="alert alert-warn" style="margin-top: 16px; margin-bottom: 0;">
+          <strong>${isZh ? "平台支持说明：" : "Platform Support Note: "}</strong>${
+            isZh
+              ? "当前原生支持 <strong>Linux（x86_64 / ARM64）</strong> 与 <strong>macOS（Apple Silicon / Intel）</strong>。Windows 原生版本尚未适配，建议 Windows 用户在 <strong>WSL2</strong> 中按上述 Linux 一键命令安装运行。"
+              : "Native binaries are built for <strong>Linux (x86_64 / ARM64)</strong> and <strong>macOS (Apple Silicon / Intel)</strong>. Native Windows builds are not yet available—Windows users are recommended to install and run Tether inside <strong>WSL2</strong> using the Linux command above."
+          }
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="between" style="margin-bottom: 12px;">
+          <h2 style="margin-bottom: 0;">${isZh ? `直接下载预编译二进制（${LATEST_RELEASE_TAG}）` : `Direct Binary Downloads (${LATEST_RELEASE_TAG})`}</h2>
+          <a class="copy-link" href="${GITHUB_LATEST_RELEASE_URL}" target="_blank" rel="noopener noreferrer">${isZh ? `查看 ${LATEST_RELEASE_TAG} 发布说明 &rarr;` : `View ${LATEST_RELEASE_TAG} Release Notes &rarr;`}</a>
+        </div>
+        <div class="release-grid">
+          ${assetCardsHtml}
+        </div>
+        <div class="divider"></div>
+        <div class="between">
+          <div>
+            <strong>${isZh ? "校验与历史版本" : "Checksums &amp; All Releases"}</strong>
+            <p class="muted" style="margin: 4px 0 0;">${
+              isZh
+                ? "手动下载压缩包后，可使用 <code>sha256sum -c --ignore-missing SHA256SUMS</code>（Linux）或 <code>shasum -a 256 -c --ignore-missing SHA256SUMS</code>（macOS）核验完整性。"
+                : "Verify manual downloads with <code>sha256sum -c --ignore-missing SHA256SUMS</code> (Linux) or <code>shasum -a 256 -c --ignore-missing SHA256SUMS</code> (macOS)."
+            }</p>
+          </div>
+          <div class="row">
+            <a class="btn btn-sm" href="${RELEASE_CHECKSUMS_URL}" rel="noopener noreferrer">SHA256SUMS</a>
+            <a class="btn btn-sm btn-icon" href="${GITHUB_RELEASES_URL}" target="_blank" rel="noopener noreferrer">${GITHUB_ICON_SVG}<span>${isZh ? "全部 GitHub Releases" : "All GitHub Releases"}</span></a>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>${isZh ? "安装完成后快速启动" : "After Installing"}</h2>
+        <div class="copy-stack">
+          ${renderCopyBox({
+            label: isZh ? "1. 验证版本" : "1. Verify installation",
+            value: "tether version",
+            locale,
+            testId: "releases-verify-version",
+          })}
+          ${renderCopyBox({
+            label: isZh ? "2. 登录并绑定设备" : "2. Authenticate & link machine",
+            value: loginCmd,
+            locale,
+            testId: "releases-login-cmd",
+          })}
+          ${renderCopyBox({
+            label: isZh ? "3. 启动代理并暴露工作目录" : "3. Start agent with workspace directory",
+            value: upCmd,
+            locale,
+            hint: isZh
+              ? "支持重复传入多个 <code>--dir</code>，也可运行 <code>tether service install --dir ./your-project</code> 安装为开机自启后台服务。"
+              : "Repeat <code>--dir</code> for multiple workspaces, or run <code>tether service install --dir ./your-project</code> to install as a background service.",
+            testId: "releases-up-cmd",
+          })}
+        </div>
+        <div class="row" style="margin-top: 16px;">
+          <a class="btn btn-primary" href="/login">${isZh ? "登录并打开控制台" : "Sign in / Open Console"}</a>
+          <a class="btn" href="/">${isZh ? "返回首页" : "Back to Home"}</a>
+        </div>
+      </div>
+
+      ${renderSiteFooter(locale)}
+    </div>`;
+
+  return layout(
+    isZh ? `下载与安装 (${LATEST_RELEASE_TAG})` : `Download & Install (${LATEST_RELEASE_TAG})`,
+    body,
+    {
+      locale,
+      extraScripts: `<script src="/assets/dashboard.js" defer></script>`,
     },
   );
 }
@@ -2369,6 +2617,7 @@ function renderDashboardGuideSection(options: {
   locale: Locale;
 }): string {
   const isZh = options.locale === "zh";
+  const installCmd = `curl -fsSL ${options.publicOrigin}/install.sh | sh`;
   const mcpUrl = `${options.publicOrigin}/mcp`;
   const loginCmd = `tether login --gateway ${options.publicOrigin}`;
   const upCmd = "tether up --dir ./your-project";
@@ -2380,40 +2629,27 @@ function renderDashboardGuideSection(options: {
       <h1 style="font-size: 1.35rem;">${isZh ? "Tether 使用教程" : "Tether Setup Guide"}</h1>
       <p class="section-sub" style="margin-bottom: 0;">${
         isZh
-          ? "3 步将你的本地开发机安全接入 Gemini。下方所有地址与命令均支持点击一键复制。"
-          : "Connect your local machine to Gemini in 3 steps. Every URL and CLI command below supports one-click copy."
+          ? "4 步将你的本地开发机安全接入 Gemini。下方所有安装脚本、地址与命令均支持点击一键复制。"
+          : "Connect your local machine to Gemini in 4 steps. Every install command, URL, and CLI snippet below supports one-click copy."
       }</p>
     </div>
 
     <div class="card guide-step">
-      <h3><span class="step-num">1</span>${isZh ? "在 Gemini 中添加 MCP 地址" : "Add MCP Endpoint in Gemini"}</h3>
+      <h3><span class="step-num">1</span>${isZh ? "一键安装本地 Tether CLI" : "Install the Local Tether CLI"}</h3>
       ${renderCopyBox({
-        label: isZh ? "MCP 地址" : "MCP Endpoint URL",
-        value: mcpUrl,
+        label: isZh ? "一键安装命令（macOS 与 Linux）" : "One-Click Install Command (macOS & Linux)",
+        value: installCmd,
         locale: options.locale,
-        testId: "guide-mcp-url",
+        extraHeadHtml: `<a class="copy-link" href="/releases">${isZh ? `下载页与校验（${LATEST_RELEASE_TAG}）&rarr;` : `Downloads &amp; Checksums (${LATEST_RELEASE_TAG}) &rarr;`}</a>`,
+        hint: isZh
+          ? "原生支持 Linux（x86_64 / ARM64）与 macOS（Apple Silicon / Intel），自动校验 SHA-256 并安装到 ~/.local/bin/tether。Windows 用户建议在 WSL2 中按 Linux 方式安装。"
+          : "Native support for Linux (x86_64 / ARM64) and macOS (Apple Silicon / Intel) with strict SHA-256 verification into ~/.local/bin/tether. Windows users are recommended to run inside WSL2.",
+        testId: "guide-install-sh",
       })}
-      <ol class="guide-list">
-        <li>${
-          isZh
-            ? "打开 <a href=\"https://gemini.google.com\" target=\"_blank\" rel=\"noopener noreferrer\" style=\"color:var(--accent);\">gemini.google.com</a>，进入 <strong>设置 (Settings)</strong> → <strong>已关联的应用 (Connected Apps)</strong> → <strong>添加自定义应用</strong>。"
-            : "Open <a href=\"https://gemini.google.com\" target=\"_blank\" rel=\"noopener noreferrer\" style=\"color:var(--accent);\">gemini.google.com</a> → <strong>Settings</strong> → <strong>Connected Apps</strong> → <strong>Add a custom app</strong>."
-        }</li>
-        <li>${
-          isZh
-            ? "粘贴上方 MCP 地址并完成 OAuth 2.1 授权。授权成功后，Gemini 网页端与手机 App 将自动同步该连接，后续新增本地设备无需在 Gemini 重新配置。"
-            : "Paste the MCP URL above and finish OAuth 2.1 authorization. The connection automatically syncs across Gemini Web and Mobile, and adding new machines later requires zero reconfiguration."
-        }</li>
-      </ol>
     </div>
 
     <div class="card guide-step">
-      <h3><span class="step-num">2</span>${isZh ? "安装本地 CLI 并登录设备" : "Install Local CLI &amp; Link Your Machine"}</h3>
-      <p style="margin-bottom: 4px;">${
-        isZh
-          ? `从 <a href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">GitHub 仓库</a> 下载或使用 Go 编译 <code>tether</code> 单文件客户端，然后在需要连接的机器上运行：`
-          : `Download a release binary or build <code>tether</code> from the <a href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">GitHub repository</a>, then run on your machine:`
-      }</p>
+      <h3><span class="step-num">2</span>${isZh ? "登录并绑定本地设备" : "Link Your Machine"}</h3>
       ${renderCopyBox({
         label: isZh ? "登录设备命令" : "Link Machine Command",
         value: loginCmd,
@@ -2464,6 +2700,28 @@ function renderDashboardGuideSection(options: {
           : "Supports repeating --dir as well. Once running, Gemini inspects all workspaces via list_machines and targets them via the workspace parameter or absolute paths.",
         testId: "guide-tether-service-multi",
       })}
+    </div>
+
+    <div class="card guide-step">
+      <h3><span class="step-num">4</span>${isZh ? "在 Gemini 中添加 MCP 地址" : "Add MCP Endpoint in Gemini"}</h3>
+      ${renderCopyBox({
+        label: isZh ? "MCP 地址" : "MCP Endpoint URL",
+        value: mcpUrl,
+        locale: options.locale,
+        testId: "guide-mcp-url",
+      })}
+      <ol class="guide-list">
+        <li>${
+          isZh
+            ? "打开 <a href=\"https://gemini.google.com\" target=\"_blank\" rel=\"noopener noreferrer\" style=\"color:var(--accent);\">gemini.google.com</a>，进入 <strong>设置 (Settings)</strong> → <strong>已关联的应用 (Connected Apps)</strong> → <strong>添加自定义应用</strong>。"
+            : "Open <a href=\"https://gemini.google.com\" target=\"_blank\" rel=\"noopener noreferrer\" style=\"color:var(--accent);\">gemini.google.com</a> → <strong>Settings</strong> → <strong>Connected Apps</strong> → <strong>Add a custom app</strong>."
+        }</li>
+        <li>${
+          isZh
+            ? "粘贴上方 MCP 地址并完成 OAuth 2.1 授权。授权成功后，Gemini 网页端与手机 App 将自动同步该连接，后续新增本地设备无需在 Gemini 重新配置。"
+            : "Paste the MCP URL above and finish OAuth 2.1 authorization. The connection automatically syncs across Gemini Web and Mobile, and adding new machines later requires zero reconfiguration."
+        }</li>
+      </ol>
     </div>
 
     <div class="card">

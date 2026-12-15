@@ -21,6 +21,18 @@ func TestCLIVersionAndHelp(t *testing.T) {
 		t.Fatalf("unexpected version output: %q", out.String())
 	}
 
+	origCommit := Commit
+	Commit = "abc1234"
+	out.Reset()
+	if err := run([]string{"version"}, &out, &errBuf); err != nil {
+		Commit = origCommit
+		t.Fatalf("version with commit failed: %v", err)
+	}
+	Commit = origCommit
+	if !strings.Contains(out.String(), "commit abc1234") || !strings.Contains(out.String(), "protocol v1") {
+		t.Fatalf("unexpected version output with commit: %q", out.String())
+	}
+
 	out.Reset()
 	if err := run([]string{"--help"}, &out, &errBuf); err != nil {
 		t.Fatalf("--help failed: %v", err)

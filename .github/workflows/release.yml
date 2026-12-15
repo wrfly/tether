@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test Agent
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: agent/go.mod
+          cache-dependency-path: agent/go.sum
+
+      - name: Vet & Test
+        working-directory: agent
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+  release:
+    name: Build & Publish Release
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: agent/go.mod
+          cache-dependency-path: agent/go.sum
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+            git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null || {
+              echo "Tag ${TAG} does not exist in repository" >&2
+              exit 1
+            }
+            git checkout --quiet "refs/tags/${TAG}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+
+          if ! printf '%s' "${TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
+            echo "Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          COMMIT="$(git rev-parse --short=7 HEAD)"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "commit=${COMMIT}" >> "${GITHUB_OUTPUT}"
+          echo "Release tag=${TAG} version=${VERSION} commit=${COMMIT}"
+
+      - name: Cross-compile archives & SHA256SUMS
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${GITHUB_WORKSPACE}/dist"
+          rm -rf "${DIST_DIR}"
+          mkdir -p "${DIST_DIR}"
+
+          TARGETS="linux/amd64 linux/arm64 darwin/arm64 darwin/amd64"
+          LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT}"
+
+          for target in ${TARGETS}; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGE_DIR="$(mktemp -d)"
+            echo "Building tether ${VERSION} (${COMMIT}) for ${GOOS}/${GOARCH}..."
+            (
+              cd agent
+              CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+                go build -trimpath -ldflags "${LDFLAGS}" -o "${STAGE_DIR}/tether" ./cmd/tether
+            )
+            chmod 0755 "${STAGE_DIR}/tether"
+            ARCHIVE="tether_${VERSION}_${GOOS}_${GOARCH}.tar.gz"
+            tar -C "${STAGE_DIR}" -czf "${DIST_DIR}/${ARCHIVE}" tether
+            rm -rf "${STAGE_DIR}"
+          done
+
+          (
+            cd "${DIST_DIR}"
+            LC_ALL=C sha256sum tether_*.tar.gz > SHA256SUMS
+            sha256sum -c SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Generate release notes
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          cat > dist/RELEASE_NOTES.md <<EOF
+          ## Tether ${TAG}
+
+          ### One-Click Install (macOS & Linux)
+
+          \`\`\`sh
+          curl -fsSL https://tether.kfd.me/install.sh | sh
+          \`\`\`
+
+          Pin this exact version:
+
+          \`\`\`sh
+          TETHER_VERSION=${TAG} curl -fsSL https://tether.kfd.me/install.sh | sh
+          \`\`\`
+
+          - **Download & Install Page:** https://tether.kfd.me/releases
+          - **Supported Platforms:** Linux (\`amd64\`, \`arm64\`) and macOS (\`Apple Silicon arm64\`, \`Intel amd64\`).
+          - **Windows Note:** Native Windows binaries are not yet available; Windows users are recommended to run Tether inside **WSL2** using the Linux installer above.
+
+          ### Verify Checksums
+
+          \`\`\`sh
+          # Linux
+          sha256sum -c --ignore-missing SHA256SUMS
+
+          # macOS
+          shasum -a 256 -c --ignore-missing SHA256SUMS
+          \`\`\`
+
+          Build commit: \`${COMMIT}\`
+          EOF
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              dist/tether_*.tar.gz \
+              dist/SHA256SUMS \
+              --clobber
+            gh release edit "${TAG}" --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "${TAG}" \
+              dist/tether_*.tar.gz \
+              dist/SHA256SUMS \
+              --title "Tether ${TAG}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --latest
+          fi

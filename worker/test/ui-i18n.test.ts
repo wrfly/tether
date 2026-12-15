@@ -1,7 +1,15 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { exports } from "cloudflare:workers";
 import { detectAcceptLanguage, LANG_COOKIE_NAME } from "../src/i18n";
-import { GITHUB_REPO_URL, GOOGLE_SITE_VERIFICATION_TOKEN } from "../src/ui";
+import {
+  GITHUB_LATEST_RELEASE_URL,
+  GITHUB_RELEASES_URL,
+  GITHUB_REPO_URL,
+  GOOGLE_SITE_VERIFICATION_TOKEN,
+  LATEST_RELEASE_TAG,
+  RELEASE_ASSETS,
+  RELEASE_CHECKSUMS_URL,
+} from "../src/ui";
 import {
   connectMockAgent,
   CookieJar,
@@ -35,7 +43,8 @@ function assertHeaderAndFooterLayout(html: string): void {
   const header = extractTagSection(html, "header");
   const footer = extractTagSection(html, "footer");
 
-  // Top-right header has GitHub link, bilingual toggle, and brand logo
+  // Top-right header has Releases link, GitHub link, bilingual toggle, and brand logo
+  expect(header).toContain('href="/releases"');
   expect(header).toContain(`href="${GITHUB_REPO_URL}"`);
   expect(header).toContain('target="_blank"');
   expect(header).toContain('rel="noopener noreferrer"');
@@ -142,7 +151,7 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
   });
 
   it("places GitHub + bilingual switcher in top-right nav and keeps privacy/terms strictly in footer across public pages", async () => {
-    for (const path of ["/", "/privacy", "/terms", "/login"]) {
+    for (const path of ["/", "/releases", "/privacy", "/terms", "/login"]) {
       const res = await exports.default.fetch(`${TEST_ORIGIN}${path}`);
       expect(res.status).toBe(200);
       const html = await res.text();
@@ -319,7 +328,7 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
       expect(zhDashHtml).not.toContain("近期审计日志");
       expect(zhDashHtml).toContain('<script src="/assets/dashboard.js" defer></script>');
 
-      // 2. /dashboard/guide (Setup Guide) inherits zh cookie and provides copy boxes for MCP, login, up, service
+      // 2. /dashboard/guide (Setup Guide) inherits zh cookie and provides copy boxes for install.sh, MCP, login, up, service
       const zhGuideRes = await jar.fetch("/dashboard/guide");
       expect(zhGuideRes.status).toBe(200);
       const zhGuideHtml = await zhGuideRes.text();
@@ -328,10 +337,17 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
       expect(zhGuideHtml).toContain('<html lang="zh-CN">');
       expect(zhGuideHtml).toContain('href="/dashboard/guide" aria-current="page"');
       expect(zhGuideHtml).toContain("Tether 使用教程");
+      expect(zhGuideHtml).toContain(`data-copy-text="curl -fsSL ${TEST_ORIGIN}/install.sh | sh"`);
+      expect(zhGuideHtml).toContain('href="/releases"');
       expect(zhGuideHtml).toContain(`data-copy-text="${TEST_ORIGIN}/mcp"`);
       expect(zhGuideHtml).toContain(`data-copy-text="tether login --gateway ${TEST_ORIGIN}"`);
       expect(zhGuideHtml).toContain('data-copy-text="tether up --dir ./your-project"');
       expect(zhGuideHtml).toContain('data-copy-text="tether service install --dir ./your-project"');
+      // Step 1 is one-click install before Step 2 login
+      const zhInstallIdx = zhGuideHtml.indexOf('data-copy-item="guide-install-sh"');
+      const zhGuideLoginIdx = zhGuideHtml.indexOf('data-copy-item="guide-device-login"');
+      expect(zhInstallIdx).toBeGreaterThan(-1);
+      expect(zhGuideLoginIdx).toBeGreaterThan(zhInstallIdx);
 
       // 3. /dashboard/settings (Personal Settings) inherits zh cookie and shows Approval & AI Reviewer form
       const zhSettingsRes = await jar.fetch("/dashboard/settings");
@@ -405,5 +421,68 @@ describe("Home UI, Brand Icons, Navigation Layout & Bilingual i18n", () => {
     } finally {
       agent.ws.close();
     }
+  });
+
+  it("serves public /install.sh (GET & HEAD) and bilingual /releases download page with strict CSP and honest platform support", async () => {
+    // 1. GET /install.sh returns POSIX shell installer with SHA-256 verification
+    const scriptRes = await exports.default.fetch(`${TEST_ORIGIN}/install.sh`);
+    expect(scriptRes.status).toBe(200);
+    expect(scriptRes.headers.get("Content-Type")).toContain("text/plain");
+    expect(scriptRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    const scriptText = await scriptRes.text();
+    expect(scriptText.startsWith("#!/bin/sh\n")).toBe(true);
+    expect(scriptText).toContain("SHA256SUMS");
+    expect(scriptText).toContain("TETHER_INSTALL_DIR");
+    expect(scriptText).toContain("wrfly/tether");
+    expect(scriptText).toContain("WSL2");
+
+    // HEAD /install.sh returns empty body with matching Content-Length
+    const scriptHead = await exports.default.fetch(`${TEST_ORIGIN}/install.sh`, { method: "HEAD" });
+    expect(scriptHead.status).toBe(200);
+    expect(scriptHead.headers.get("Content-Length")).toBe(scriptRes.headers.get("Content-Length"));
+    expect((await scriptHead.arrayBuffer()).byteLength).toBe(0);
+
+    // POST /install.sh returns 405
+    const scriptPost = await exports.default.fetch(`${TEST_ORIGIN}/install.sh`, { method: "POST" });
+    expect(scriptPost.status).toBe(405);
+    expect(scriptPost.headers.get("Allow")).toBe("GET, HEAD");
+
+    // 2. GET /releases (English default, unauthenticated)
+    const enRelRes = await exports.default.fetch(`${TEST_ORIGIN}/releases`);
+    expect(enRelRes.status).toBe(200);
+    const enRelHtml = await enRelRes.text();
+    assertStrictCspAndNoInlineScript(enRelRes, enRelHtml);
+    assertHeaderAndFooterLayout(enRelHtml);
+    expect(enRelHtml).toContain('<html lang="en">');
+    expect(enRelHtml).toContain('<script src="/assets/dashboard.js" defer></script>');
+    expect(enRelHtml).toContain(LATEST_RELEASE_TAG);
+    expect(enRelHtml).toContain(`data-copy-text="curl -fsSL ${TEST_ORIGIN}/install.sh | sh"`);
+    expect(enRelHtml).toContain(
+      `data-copy-text="TETHER_VERSION=${LATEST_RELEASE_TAG} curl -fsSL ${TEST_ORIGIN}/install.sh | sh"`,
+    );
+    expect(enRelHtml).toContain('href="/install.sh"');
+    expect(enRelHtml).toContain(`href="${RELEASE_CHECKSUMS_URL}"`);
+    expect(enRelHtml).toContain(`href="${GITHUB_RELEASES_URL}"`);
+    expect(enRelHtml).toContain(`href="${GITHUB_LATEST_RELEASE_URL}"`);
+    expect(enRelHtml).toContain("WSL2");
+    expect(enRelHtml).not.toContain("install.ps1");
+    expect(enRelHtml).not.toContain("windows_amd64");
+    for (const asset of RELEASE_ASSETS) {
+      expect(enRelHtml).toContain(`href="${asset.downloadUrl}"`);
+      expect(enRelHtml).toContain(asset.filename);
+    }
+
+    // 3. GET /releases/?lang=zh renders Simplified Chinese & preserves strict CSP
+    const zhRelRes = await exports.default.fetch(`${TEST_ORIGIN}/releases/?lang=zh`);
+    expect(zhRelRes.status).toBe(200);
+    const zhRelHtml = await zhRelRes.text();
+    assertStrictCspAndNoInlineScript(zhRelRes, zhRelHtml);
+    assertHeaderAndFooterLayout(zhRelHtml);
+    expect(zhRelHtml).toContain('<html lang="zh-CN">');
+    expect(zhRelHtml).toContain("下载与安装 Tether CLI");
+    expect(zhRelHtml).toContain(`最新版本：${LATEST_RELEASE_TAG}`);
+    expect(zhRelHtml).toContain("一键安装（macOS 与 Linux）");
+    expect(zhRelHtml).toContain("WSL2");
+    expect(zhRelHtml).toContain(`href="${RELEASE_CHECKSUMS_URL}"`);
   });
 });

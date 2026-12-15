@@ -55,6 +55,7 @@ import {
   renderErrorPage,
   renderLandingPage,
   renderPrivacyPage,
+  renderReleasesPage,
   renderSignInPage,
   renderTermsPage,
   type DashboardTab,
@@ -486,6 +487,22 @@ export async function handleHomeGet(
     );
   }
   return renderAuthenticatedDashboardResponse(request, env, session);
+}
+
+/**
+ * GET /releases — Public Download & Install page (no authentication required).
+ */
+export function handleReleasesGet(request: Request, env: TetherEnv): Response {
+  const localeCtx = resolvePageLocale(request, env);
+  return htmlResponse(
+    renderReleasesPage({
+      publicOrigin: getPublicOrigin(request, env),
+      locale: localeCtx.locale,
+      toggleHref: localeCtx.toggleHref,
+    }),
+    200,
+    withLocaleCookie(localeCtx),
+  );
 }
 
 /**

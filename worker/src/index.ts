@@ -25,6 +25,7 @@ import {
   handleDeviceTokenPost,
   handleHomeGet,
   handlePrivacyGet,
+  handleReleasesGet,
   handleSessionRuleDelete,
   handleSessionRulesClear,
   handleSettingsGet,
@@ -33,6 +34,7 @@ import {
   handleTermsGet,
 } from "./device-api";
 import { getPublicOrigin, isLoopbackHostname, logEvent, type TetherEnv } from "./env";
+import { installScriptResponse } from "./install-script";
 import { mcpApiHandler } from "./mcp";
 import {
   appleTouchIconResponse,
@@ -92,6 +94,12 @@ function matchStaticAsset(pathname: string, method: string): Response | null {
   if (pathname === "/assets/dashboard.js") {
     return isReadMethod
       ? dashboardScriptResponse(method)
+      : new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+  }
+
+  if (pathname === "/install.sh") {
+    return isReadMethod
+      ? installScriptResponse(method)
       : new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
   }
 
@@ -199,9 +207,13 @@ const controlPlaneHandler: ExportedHandler<TetherEnv> & {
         return staticAsset;
       }
 
-      // Public landing & legal/compliance pages (unauthenticated 200 OK)
+      // Public landing, downloads & legal/compliance pages (unauthenticated 200 OK)
       if (pathname === "/" && method === "GET") {
         return handleHomeGet(request, env);
+      }
+
+      if ((pathname === "/releases" || pathname === "/releases/") && method === "GET") {
+        return handleReleasesGet(request, env);
       }
 
       if (pathname === "/privacy" && method === "GET") {
