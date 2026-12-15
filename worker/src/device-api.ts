@@ -40,6 +40,7 @@ import {
   renderErrorPage,
   renderSignInPage,
 } from "./ui";
+import { DEFAULT_AUDIT_LIMIT, MAX_AUDIT_ROWS } from "./user-hub";
 
 const MAX_DEVICE_NAME_LENGTH = 64;
 
@@ -420,7 +421,7 @@ export async function handleDashboardGet(
 
   const [devices, audits] = await Promise.all([
     getMergedUserDevices(session.userId, env),
-    env.USER_HUB.getByName(session.userId).getAuditLogs(50),
+    env.USER_HUB.getByName(session.userId).getAuditLogs(DEFAULT_AUDIT_LIMIT),
   ]);
 
   return htmlResponse(
@@ -579,7 +580,7 @@ export async function handleDeviceDelete(
 }
 
 /**
- * GET /api/audit?limit=50 — Fetches recent metadata-only audit logs from UserHubDO (max 200).
+ * GET /api/audit?limit=10 — Fetches recent metadata-only audit logs from UserHubDO (default 10, max 50).
  */
 export async function handleAuditGet(
   request: Request,
@@ -591,9 +592,45 @@ export async function handleAuditGet(
   }
 
   const url = new URL(request.url);
-  const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "50", 10);
-  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(1, rawLimit), 200) : 50;
+  const rawLimit = Number.parseInt(
+    url.searchParams.get("limit") ?? String(DEFAULT_AUDIT_LIMIT),
+    10,
+  );
+  const limit = Number.isFinite(rawLimit)
+    ? Math.min(Math.max(1, rawLimit), MAX_AUDIT_ROWS)
+    : DEFAULT_AUDIT_LIMIT;
 
   const entries = await env.USER_HUB.getByName(session.userId).getAuditLogs(limit);
   return Response.json({ entries }, { headers: { "Cache-Control": "no-store" } });
+}
+
+/**
+ * DELETE /api/audit — Clears all stored metadata-only audit logs for the authenticated user.
+ */
+export async function handleAuditDelete(
+  request: Request,
+  env: TetherEnv,
+): Promise<Response> {
+  const session = await getAuthenticatedSession(request, env);
+  if (!session) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+
+  const publicOrigin = getPublicOrigin(request, env);
+  const csrfOk = await verifyCsrf(request, publicOrigin, request.headers.get("X-CSRF-Token"));
+  if (!csrfOk) {
+    return Response.json({ error: "invalid_csrf" }, { status: 403 });
+  }
+
+  const { deleted } = await env.USER_HUB.getByName(session.userId).clearAuditLogs();
+
+  logEvent("info", "audit_logs_cleared", {
+    user_id: session.userId,
+    deleted,
+  });
+
+  return Response.json(
+    { cleared: true, deleted },
+    { headers: { "Cache-Control": "no-store" } },
+  );
 }

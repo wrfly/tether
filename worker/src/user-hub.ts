@@ -26,7 +26,8 @@ import {
   type ToolResultFrame,
 } from "./protocol";
 
-const MAX_AUDIT_ROWS = 1000;
+export const MAX_AUDIT_ROWS = 50;
+export const DEFAULT_AUDIT_LIMIT = 10;
 const MAX_INCOMING_FRAME_BYTES = 2 * 1024 * 1024; // 2 MiB defensive frame cap
 const MAX_MACHINE_NAME_LENGTH = 64;
 const MAX_META_SHORT_LENGTH = 32;
@@ -194,6 +195,16 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at
         ON audit_logs(created_at DESC);
     `);
+    this.pruneAuditLogs();
+  }
+
+  private pruneAuditLogs(): void {
+    this.ctx.storage.sql.exec(
+      `DELETE FROM audit_logs WHERE id NOT IN (
+        SELECT id FROM audit_logs ORDER BY id DESC LIMIT ?
+      )`,
+      MAX_AUDIT_ROWS,
+    );
   }
 
   /**
@@ -618,16 +629,11 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       now,
     );
 
-    this.ctx.storage.sql.exec(
-      `DELETE FROM audit_logs WHERE id NOT IN (
-        SELECT id FROM audit_logs ORDER BY id DESC LIMIT ?
-      )`,
-      MAX_AUDIT_ROWS,
-    );
+    this.pruneAuditLogs();
   }
 
-  async getAuditLogs(limit = 50): Promise<AuditLogEntry[]> {
-    const capped = Math.min(Math.max(1, Math.floor(limit)), 200);
+  async getAuditLogs(limit = DEFAULT_AUDIT_LIMIT): Promise<AuditLogEntry[]> {
+    const capped = Math.min(Math.max(1, Math.floor(limit)), MAX_AUDIT_ROWS);
     const rows = this.ctx.storage.sql
       .exec<AuditRow>("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", capped)
       .toArray();
@@ -644,6 +650,17 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       truncated: row.truncated === 1,
       created_at: row.created_at,
     }));
+  }
+
+  async clearAuditLogs(): Promise<{ deleted: number }> {
+    const countRow = this.ctx.storage.sql
+      .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM audit_logs")
+      .one();
+    const deleted = Number(countRow?.cnt ?? 0);
+    if (deleted > 0) {
+      this.ctx.storage.sql.exec("DELETE FROM audit_logs");
+    }
+    return { deleted };
   }
 
   override async webSocketMessage(

@@ -103,6 +103,51 @@ describe("UserHubDO SQLite persistence and isolation", () => {
     expect(await userB.listMachines()).toHaveLength(0);
     expect(await userB.getAuditLogs(10)).toHaveLength(0);
   });
+
+  it("caps audit_logs retention at 50 rows, defaults getAuditLogs to 10, and supports clearAuditLogs", async () => {
+    const userTrim = env.USER_HUB.getByName("user-audit-cap-test");
+    const userOther = env.USER_HUB.getByName("user-audit-other-test");
+
+    await userOther.recordAudit({
+      call_id: "other-1",
+      device_id: "dev-other",
+      machine_name: "other-box",
+      tool_name: "read",
+      status: "ok",
+      duration_ms: 5,
+      truncated: false,
+    });
+
+    for (let i = 1; i <= 65; i++) {
+      await userTrim.recordAudit({
+        call_id: `call-${i}`,
+        device_id: "dev-1",
+        machine_name: "macbook",
+        tool_name: "read",
+        status: "ok",
+        duration_ms: i,
+        truncated: false,
+      });
+    }
+
+    // Default limit is 10, newest first
+    const defaultLogs = await userTrim.getAuditLogs();
+    expect(defaultLogs).toHaveLength(10);
+    expect(defaultLogs[0].call_id).toBe("call-65");
+    expect(defaultLogs[9].call_id).toBe("call-56");
+
+    // Requesting > 50 is capped at 50, and older rows (1..15) were trimmed
+    const allLogs = await userTrim.getAuditLogs(200);
+    expect(allLogs).toHaveLength(50);
+    expect(allLogs[0].call_id).toBe("call-65");
+    expect(allLogs[49].call_id).toBe("call-16");
+
+    // clearAuditLogs removes all rows for this user without affecting other users
+    expect(await userTrim.clearAuditLogs()).toEqual({ deleted: 50 });
+    expect(await userTrim.getAuditLogs(50)).toHaveLength(0);
+    expect(await userTrim.clearAuditLogs()).toEqual({ deleted: 0 });
+    expect(await userOther.getAuditLogs(10)).toHaveLength(1);
+  });
 });
 
 describe("Protocol contract and 64 KiB truncation", () => {

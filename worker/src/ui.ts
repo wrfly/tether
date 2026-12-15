@@ -83,10 +83,24 @@ export const DASHBOARD_SCRIPT = `(() => {
     else alert('Failed to revoke device');
   }
 
+  async function clearAuditLogs() {
+    if (!confirm('Clear all recent audit logs?')) return;
+    const res = await fetch('/api/audit', {
+      method: 'DELETE',
+      headers: { 'X-CSRF-Token': getCsrfToken() }
+    });
+    if (res.ok) location.reload();
+    else alert('Failed to clear audit logs');
+  }
+
   document.addEventListener('click', (event) => {
     const target = event.target instanceof Element ? event.target.closest('button[data-action]') : null;
     if (!target) return;
     const action = target.getAttribute('data-action');
+    if (action === 'clear-audit') {
+      void clearAuditLogs();
+      return;
+    }
     const id = target.getAttribute('data-device-id') || '';
     const name = target.getAttribute('data-device-name') || '';
     if (!id) return;
@@ -535,8 +549,15 @@ export function renderDashboardPage(options: {
       </div>
 
       <div class="card">
-        <h2>Recent Audit Log (Metadata Only)</h2>
-        <p class="muted">Zero file contents, paths, or command outputs are persisted on the gateway.</p>
+        <div class="between" style="margin-bottom: 8px;">
+          <h2 style="margin-bottom: 0;">Recent Audit Log (Metadata Only)</h2>
+          ${
+            options.audits.length > 0
+              ? `<button type="button" class="btn btn-sm btn-danger" data-action="clear-audit">Clear</button>`
+              : ""
+          }
+        </div>
+        <p class="muted">Showing up to 10 most recent tool calls (max 50 retained). Zero file contents, paths, or command outputs are persisted on the gateway.</p>
         <table>
           <thead>
             <tr><th>Time (UTC)</th><th>Machine</th><th>Tool</th><th>Status</th><th>Duration</th><th>Truncated</th></tr>

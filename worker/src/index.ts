@@ -11,6 +11,7 @@ import {
   handleUpstreamLoginStart,
 } from "./auth";
 import {
+  handleAuditDelete,
   handleAuditGet,
   handleDashboardGet,
   handleDeviceCodePost,
@@ -162,8 +163,13 @@ const controlPlaneHandler: ExportedHandler<TetherEnv> & {
         });
       }
 
-      if (pathname === "/api/audit" && method === "GET") {
-        return handleAuditGet(request, env);
+      if (pathname === "/api/audit") {
+        if (method === "GET") return handleAuditGet(request, env);
+        if (method === "DELETE") return handleAuditDelete(request, env);
+        return new Response("Method Not Allowed", {
+          status: 405,
+          headers: { Allow: "GET, DELETE" },
+        });
       }
 
       return Response.json({ error: "not_found" }, { status: 404 });

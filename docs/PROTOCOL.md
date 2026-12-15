@@ -499,7 +499,8 @@ All `/api/devices*` and `/api/audit` endpoints require a valid Tether web sessio
 | `GET /api/devices` | List user's active devices merged with live online status from `UserHubDO` | — | `{ "devices": MachineInfo[] }` |
 | `PATCH /api/devices/:deviceId` | Rename machine or set as default | `{ "name"?: string, "is_default"?: boolean }` | `{ "device": MachineInfo }` |
 | `DELETE /api/devices/:deviceId` | Revoke device in D1 and disconnect active WSS in `UserHubDO` | — | `{ "revoked": true, "device_id": string }` |
-| `GET /api/audit?limit=50` | Fetch recent metadata-only audit logs from `UserHubDO` (max `limit=200`) | — | `{ "entries": AuditLogEntry[] }` |
+| `GET /api/audit?limit=10` | Fetch recent metadata-only audit logs from `UserHubDO` (default `10`, max `50`) | — | `{ "entries": AuditLogEntry[] }` |
+| `DELETE /api/audit` | Clear all stored metadata-only audit logs in `UserHubDO` (requires CSRF) | — | `{ "cleared": true, "deleted": number }` |
 | `GET /health` | Unauthenticated liveness check | — | `{ "ok": true, "service": "tether-gateway", "protocol_version": 1 }` |
 
 ---
@@ -597,4 +598,4 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at
   ON audit_logs(created_at DESC);
 ```
 
-> **Privacy Invariant**: Neither `machines` nor `audit_logs` has any column for tool arguments, file paths, file contents, command lines, or stdout/stderr. Retention trims `audit_logs` to the most recent 1,000 rows per user.
+> **Privacy Invariant**: Neither `machines` nor `audit_logs` has any column for tool arguments, file paths, file contents, command lines, or stdout/stderr. Retention trims `audit_logs` to the most recent 50 rows per user.
