@@ -67,11 +67,15 @@ make agent-build
 # 1) Authenticate via browser Device Flow (defaults to https://tether.kfd.me; override with --gateway or TETHER_GATEWAY)
 tether login
 
-# 2) Connect this machine scoped to a working directory
+# 2) Connect this machine scoped to one or more working directories
 tether up --name macbook --dir ~/workspace
+
+# Multi-workspace example (repeatable --dir; optional name=path aliases; unnamed folders use basename with auto-dedup)
+tether up --name macbook --dir api=~/repos/api --dir web=~/repos/web --dir ~/docs
 
 # Optional: install as a background user service (launchd on macOS / systemd --user on Linux)
 tether service install --name macbook --dir ~/workspace
+tether service install --name macbook --dir api=~/repos/api --dir web=~/repos/web
 ```
 
 ### 3. Add Tether to Gemini Connected Apps
@@ -159,7 +163,7 @@ make check
 
 1. **In-Memory Relay Only**: The Cloudflare gateway relays MCP tool arguments and results strictly in memory over TLS. File contents, diffs, command inputs, and command outputs are **never persisted** to D1, KV, R2, Durable Object storage, or Worker logs.
 2. **No Persisted Tool Invocation Logs**: The gateway does not persist any tool invocation history or audit logs in D1 or Durable Object SQLite; only transient metadata-only structured events (`call_id`, `device_id`, `machine_name`, `tool`, `status`, `error_code`, `duration_ms`, `truncated`) are emitted to Cloudflare Workers Logs for troubleshooting.
-3. **Local `--dir` Hard Guardrail**: Every filesystem path and `bash` working directory is canonicalized via `filepath.EvalSymlinks` (including parent resolution for new files) and verified to stay strictly inside the `--dir` root. Pass `--dir /` explicitly only if you intentionally want full-filesystem access.
+3. **Local `--dir` Multi-Root Hard Guardrail**: Every `--dir` workspace root is canonicalized via `filepath.EvalSymlinks` at startup and independently guarded. Every filesystem path and `bash` working directory is resolved via `EvalSymlinks` (including parent and dangling-symlink resolution for new files) and verified to stay strictly inside an authorized root (preventing `..` traversal, prefix confusion such as `/tmp/a` vs `/tmp/ab`, and symlink escapes). Pass `--dir /` explicitly only if you intentionally want full-filesystem access.
 4. **64 KiB Output Cap**: All tool outputs are UTF-8 safely truncated at `65536` bytes on the Agent before transmission to prevent memory spikes or context flooding.
 5. **Per-Device Tokens & Instant Revocation**: Each machine receives its own random token; only its `SHA-256` hash is stored in D1. Revoking a machine in the web dashboard immediately marks it revoked in D1 and closes its active WebSocket inside `UserHubDO`.
 

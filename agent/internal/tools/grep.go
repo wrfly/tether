@@ -98,7 +98,7 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 	if strings.TrimSpace(args.Path) != "" {
 		searchPath = args.Path
 	}
-	resolved, err := e.guard.ResolveExisting(searchPath)
+	resolved, ws, err := e.guard.ResolveExisting(args.Workspace, searchPath)
 	if err != nil {
 		return toolOutput{}, err
 	}
@@ -115,13 +115,13 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 		stopEarly     bool
 	)
 
-	searchFile := func(filePath, relToRoot string) error {
+	searchFile := func(filePath, relInWorkspace, displayPath string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if filter != nil {
 			base := filepath.Base(filePath)
-			if !filter.Match(base) && !filter.Match(relToRoot) {
+			if !filter.Match(base) && !filter.Match(relInWorkspace) && !filter.Match(displayPath) {
 				return nil
 			}
 		}
@@ -169,7 +169,7 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 			if out.Len() > 0 {
 				out.WriteByte('\n')
 			}
-			fmt.Fprintf(&out, "%s%c%d%c%s", relToRoot, sep, num, sep, text)
+			fmt.Fprintf(&out, "%s%c%d%c%s", displayPath, sep, num, sep, text)
 		}
 
 		for {
@@ -274,7 +274,7 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 				},
 			}, nil
 		}
-		if err := searchFile(resolved, e.guard.RelPath(resolved)); err != nil {
+		if err := searchFile(resolved, ws.Guard.RelPath(resolved), e.guard.FormatPath(ws, resolved)); err != nil {
 			return toolOutput{}, err
 		}
 	} else {
@@ -312,7 +312,7 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 				var entryInfo os.FileInfo
 				if isSymlink {
 					realPath, evalErr := filepath.EvalSymlinks(fullPath)
-					if evalErr != nil || !e.guard.isWithinRoot(realPath) {
+					if evalErr != nil || !ws.Guard.isWithinRoot(realPath) {
 						continue
 					}
 					targetPath = realPath
@@ -336,7 +336,7 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 							realDir = r
 						}
 					}
-					if !e.guard.isWithinRoot(realDir) || visitedDirs[realDir] {
+					if !ws.Guard.isWithinRoot(realDir) || visitedDirs[realDir] {
 						continue
 					}
 					visitedDirs[realDir] = true
@@ -349,7 +349,7 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 				if !entryInfo.Mode().IsRegular() || entryInfo.Size() > maxGrepFileBytes {
 					continue
 				}
-				if err := searchFile(targetPath, e.guard.RelPath(fullPath)); err != nil {
+				if err := searchFile(targetPath, ws.Guard.RelPath(fullPath), e.guard.FormatPath(ws, fullPath)); err != nil {
 					return err
 				}
 			}

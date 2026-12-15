@@ -28,6 +28,7 @@ type Spec struct {
 	BinaryPath string
 	Name       string
 	Dir        string
+	Dirs       []string
 	GatewayURL string
 	ConfigPath string
 	LogDir     string
@@ -249,11 +250,47 @@ func (m *Manager) Status(ctx context.Context) (StatusInfo, error) {
 	return info, nil
 }
 
+// effectiveDirs returns the ordered list of --dir arguments from Spec,
+// preferring Dirs when provided and falling back to legacy single Dir.
+func effectiveDirs(spec Spec) []string {
+	if len(spec.Dirs) > 0 {
+		out := make([]string, 0, len(spec.Dirs))
+		for _, d := range spec.Dirs {
+			if strings.TrimSpace(d) != "" {
+				out = append(out, d)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if strings.TrimSpace(spec.Dir) != "" {
+		return []string{spec.Dir}
+	}
+	return nil
+}
+
+// workingDirectory returns the filesystem path of the primary directory,
+// stripping any optional "name=" workspace alias prefix.
+func workingDirectory(spec Spec) string {
+	dirs := effectiveDirs(spec)
+	if len(dirs) == 0 {
+		return ""
+	}
+	first := dirs[0]
+	if eq := strings.IndexByte(first, '='); eq > 0 && !strings.ContainsAny(first[:eq], `/\`) {
+		if pathPart := first[eq+1:]; strings.TrimSpace(pathPart) != "" {
+			return pathPart
+		}
+	}
+	return first
+}
+
 // buildUpArgs constructs the canonical `tether up` argument list from Spec.
 func buildUpArgs(spec Spec) []string {
 	args := []string{spec.BinaryPath, "up"}
-	if strings.TrimSpace(spec.Dir) != "" {
-		args = append(args, "--dir", spec.Dir)
+	for _, d := range effectiveDirs(spec) {
+		args = append(args, "--dir", d)
 	}
 	if strings.TrimSpace(spec.Name) != "" {
 		args = append(args, "--name", spec.Name)
@@ -286,8 +323,8 @@ func RenderSystemdUnit(spec Spec) (string, error) {
 	b.WriteString("[Service]\n")
 	b.WriteString("Type=simple\n")
 	fmt.Fprintf(&b, "ExecStart=%s\n", strings.Join(quotedArgs, " "))
-	if strings.TrimSpace(spec.Dir) != "" {
-		fmt.Fprintf(&b, "WorkingDirectory=%s\n", escapeSystemdValue(spec.Dir))
+	if workDir := workingDirectory(spec); workDir != "" {
+		fmt.Fprintf(&b, "WorkingDirectory=%s\n", escapeSystemdValue(workDir))
 	}
 	b.WriteString("Restart=on-failure\n")
 	b.WriteString("RestartSec=5\n")
@@ -317,9 +354,9 @@ func RenderLaunchdPlist(spec Spec) (string, error) {
 		fmt.Fprintf(&b, "    <string>%s</string>\n", escapeXML(a))
 	}
 	b.WriteString("  </array>\n")
-	if strings.TrimSpace(spec.Dir) != "" {
+	if workDir := workingDirectory(spec); workDir != "" {
 		b.WriteString("  <key>WorkingDirectory</key>\n")
-		fmt.Fprintf(&b, "  <string>%s</string>\n", escapeXML(spec.Dir))
+		fmt.Fprintf(&b, "  <string>%s</string>\n", escapeXML(workDir))
 	}
 	b.WriteString("  <key>RunAtLoad</key>\n")
 	b.WriteString("  <true/>\n")
@@ -357,6 +394,11 @@ func validateSpec(spec Spec) error {
 	for k, v := range fields {
 		if strings.ContainsAny(v, "\r\n\x00") {
 			return fmt.Errorf("service spec field %s contains forbidden control characters", k)
+		}
+	}
+	for i, d := range spec.Dirs {
+		if strings.ContainsAny(d, "\r\n\x00") {
+			return fmt.Errorf("service spec field Dirs[%d] contains forbidden control characters", i)
 		}
 	}
 	return nil

@@ -139,6 +139,7 @@ export interface UserSettingsPublic {
 export type ApprovalStatus = "pending" | "approved" | "denied";
 
 export interface PendingApprovalSummary {
+  workspace?: string;
   path?: string;
   command?: string;
   cwd?: string;
@@ -179,6 +180,11 @@ export interface ProtocolError {
   message: string;
 }
 
+export interface WorkspaceInfo {
+  name: string;
+  path: string;
+}
+
 export interface MachineInfo {
   device_id: string;
   name: string;
@@ -187,6 +193,7 @@ export interface MachineInfo {
   os?: string;
   arch?: string;
   root_dir?: string;
+  workspaces?: WorkspaceInfo[];
   agent_version?: string;
   connected_at?: string;
   last_seen_at?: string;
@@ -204,6 +211,7 @@ export interface HelloFrame {
   os: string;
   arch: string;
   root_dir: string;
+  workspaces?: WorkspaceInfo[];
   agent_version: string;
   capabilities: AgentToolName[];
 }
@@ -328,6 +336,13 @@ const MACHINE_PROPERTY = {
   description: "Optional target machine name or device_id. Omit to use your default or sole online machine.",
 } as const;
 
+const WORKSPACE_PROPERTY = {
+  type: "string",
+  minLength: 1,
+  description:
+    "Optional authorized workspace name on the target machine (see list_machines workspaces). Omit to use the default workspace, an absolute path inside an allowed workspace, or a '<workspace>/<subpath>' prefix.",
+} as const;
+
 const REASON_PROPERTY = {
   type: "string",
   minLength: 1,
@@ -345,7 +360,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "list_machines",
     description:
-      "List all machines registered to your Tether account with online status, default flag, OS/arch, and allowed root directory.",
+      "List all machines registered to your Tether account with online status, default flag, OS/arch, primary root_dir, and all authorized workspaces ([{ name, path }]).",
     inputSchema: {
       type: "object",
       properties: {},
@@ -361,15 +376,17 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "read",
     description:
-      "Read a UTF-8 text file inside the target machine's allowed root directory with 1-based line pagination.",
+      "Read a UTF-8 text file inside the target machine's allowed workspace directories with 1-based line pagination.",
     inputSchema: {
       type: "object",
       properties: {
         path: {
           type: "string",
           minLength: 1,
-          description: "File path relative to agent --dir (or absolute path inside --dir).",
+          description:
+            "File path relative to the selected/default workspace, '<workspace>/<subpath>', or an absolute path inside an allowed --dir workspace.",
         },
+        workspace: WORKSPACE_PROPERTY,
         offset: {
           type: "integer",
           minimum: 1,
@@ -398,19 +415,21 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "glob",
     description:
-      "Find files matching a glob pattern (*, **, ?, {a,b}) inside the target machine's allowed root directory.",
+      "Find files matching a glob pattern (*, **, ?, {a,b}) inside the target machine's allowed workspace directories.",
     inputSchema: {
       type: "object",
       properties: {
         pattern: {
           type: "string",
           minLength: 1,
-          description: "Glob pattern evaluated relative to path/root directory.",
+          description: "Glob pattern evaluated relative to path/workspace directory.",
         },
         path: {
           type: "string",
-          description: "Optional subdirectory relative to agent --dir (defaults to '.').",
+          description:
+            "Optional subdirectory relative to workspace, '<workspace>/<subpath>', or absolute path inside an allowed --dir (defaults to '.').",
         },
+        workspace: WORKSPACE_PROPERTY,
         max_results: {
           type: "integer",
           minimum: 1,
@@ -433,7 +452,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "grep",
     description:
-      "Search text files inside the target machine's allowed root directory using an RE2 regex or literal string.",
+      "Search text files inside the target machine's allowed workspace directories using an RE2 regex or literal string.",
     inputSchema: {
       type: "object",
       properties: {
@@ -444,8 +463,10 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         path: {
           type: "string",
-          description: "Optional file or subdirectory relative to agent --dir (defaults to '.').",
+          description:
+            "Optional file or subdirectory relative to workspace, '<workspace>/<subpath>', or absolute path inside an allowed --dir (defaults to '.').",
         },
+        workspace: WORKSPACE_PROPERTY,
         glob: {
           type: "string",
           description: "Optional filename glob filter (e.g. '*.go', '*.ts').",
@@ -558,15 +579,17 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "write",
     description:
-      "Create or atomically overwrite a UTF-8 text file inside the target machine's allowed root directory.",
+      "Create or atomically overwrite a UTF-8 text file inside the target machine's allowed workspace directories.",
     inputSchema: {
       type: "object",
       properties: {
         path: {
           type: "string",
           minLength: 1,
-          description: "Target file path within agent --dir.",
+          description:
+            "Target file path relative to workspace, '<workspace>/<subpath>', or absolute path within an allowed --dir.",
         },
+        workspace: WORKSPACE_PROPERTY,
         content: {
           type: "string",
           description: "Complete UTF-8 file content to write (max 1 MiB).",
@@ -574,7 +597,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         create_dirs: {
           type: "boolean",
           default: true,
-          description: "Create missing parent directories inside agent --dir.",
+          description: "Create missing parent directories inside the allowed workspace.",
         },
         reason: REASON_PROPERTY,
         machine: MACHINE_PROPERTY,
@@ -593,15 +616,17 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "edit",
     description:
-      "Replace exact text in an existing file inside the target machine's allowed root directory and return a unified diff.",
+      "Replace exact text in an existing file inside the target machine's allowed workspace directories and return a unified diff.",
     inputSchema: {
       type: "object",
       properties: {
         path: {
           type: "string",
           minLength: 1,
-          description: "Target file path within agent --dir.",
+          description:
+            "Target file path relative to workspace, '<workspace>/<subpath>', or absolute path within an allowed --dir.",
         },
+        workspace: WORKSPACE_PROPERTY,
         old_string: {
           type: "string",
           minLength: 1,
@@ -633,7 +658,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "bash",
     description:
-      "Execute a shell command inside the target machine's allowed root directory. Waits up to wait_sec (default 15s) synchronously; longer commands continue in the background and return a job_id for bash_status.",
+      "Execute a shell command inside the target machine's allowed workspace directories. Waits up to wait_sec (default 15s) synchronously; longer commands continue in the background and return a job_id for bash_status.",
     inputSchema: {
       type: "object",
       properties: {
@@ -644,8 +669,10 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         cwd: {
           type: "string",
-          description: "Optional working directory relative to agent --dir (defaults to --dir).",
+          description:
+            "Optional working directory relative to workspace, '<workspace>/<subpath>', or absolute path inside an allowed --dir (defaults to selected/default workspace root).",
         },
+        workspace: WORKSPACE_PROPERTY,
         wait_sec: {
           type: "integer",
           minimum: 1,

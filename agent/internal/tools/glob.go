@@ -63,7 +63,7 @@ func (e *LocalExecutor) execGlob(ctx context.Context, raw map[string]any) (toolO
 	if strings.TrimSpace(args.Path) != "" {
 		searchPath = args.Path
 	}
-	baseDir, err := e.guard.ResolveExisting(searchPath)
+	baseDir, ws, err := e.guard.ResolveExisting(args.Workspace, searchPath)
 	if err != nil {
 		return toolOutput{}, err
 	}
@@ -108,7 +108,7 @@ func (e *LocalExecutor) execGlob(ctx context.Context, raw map[string]any) (toolO
 
 			if isSymlink {
 				resolved, evalErr := filepath.EvalSymlinks(fullPath)
-				if evalErr != nil || !e.guard.isWithinRoot(resolved) {
+				if evalErr != nil || !ws.Guard.isWithinRoot(resolved) {
 					continue
 				}
 				targetPath = resolved
@@ -132,7 +132,7 @@ func (e *LocalExecutor) execGlob(ctx context.Context, raw map[string]any) (toolO
 						realDir = r
 					}
 				}
-				if !e.guard.isWithinRoot(realDir) || visitedDirs[realDir] {
+				if !ws.Guard.isWithinRoot(realDir) || visitedDirs[realDir] {
 					continue
 				}
 				visitedDirs[realDir] = true
@@ -143,7 +143,7 @@ func (e *LocalExecutor) execGlob(ctx context.Context, raw map[string]any) (toolO
 			}
 
 			if matcher.Match(relToBase) {
-				relToRoot := e.guard.RelPath(fullPath)
+				relToRoot := e.guard.FormatPath(ws, fullPath)
 				matches = append(matches, globEntry{
 					relPath: relToRoot,
 					modTime: info.ModTime(),

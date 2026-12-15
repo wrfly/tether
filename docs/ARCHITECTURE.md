@@ -50,8 +50,8 @@ Deployed as a single Cloudflare Worker (`tether-gateway`) with four bindings:
 Single Go binary (`github.com/wrfly/tether/agent`) with four subcommands:
 
 - `tether login [--gateway URL] [--name NAME]`: Runs Device Flow (`POST /api/device/code` → prints `verification_uri_complete` & `user_code` → polls `POST /api/device/token`) and writes per-machine credentials to `~/.config/tether/config.json` (`0600` permissions).
-- `tether up [--name NAME] [--dir PATH] [--gateway URL]`: Connects outbound WSS to `/agent/connect`, completes `hello` / `hello_ack`, sends plain-text `"ping"` every 30s, executes incoming `tool_call` frames within `--dir`, and reconnects on drop with exponential backoff + jitter.
-- `tether service install|uninstall|status`: Generates and manages a user-level background service (`~/Library/LaunchAgents/io.tether.agent.plist` on macOS via `launchd`, `~/.config/systemd/user/tether.service` on Linux via `systemd --user`).
+- `tether up [--name NAME] [--dir [ALIAS=]PATH]... [--gateway URL]`: Connects outbound WSS to `/agent/connect`, completes `hello` (reporting `root_dir` + `workspaces`) / `hello_ack`, sends plain-text `"ping"` every 30s, executes incoming `tool_call` frames strictly within the configured `--dir` roots (`MultiPathGuard`), and reconnects on drop with exponential backoff + jitter.
+- `tether service install [--dir [ALIAS=]PATH]... | uninstall | status`: Generates and manages a user-level background service (`~/Library/LaunchAgents/io.tether.agent.plist` on macOS via `launchd`, `~/.config/systemd/user/tether.service` on Linux via `systemd --user`).
 - `tether version`: Prints binary version, protocol version, OS/arch, and Go runtime version.
 
 ---
@@ -211,6 +211,7 @@ Because Cloudflare evicts an idle DO from memory while keeping WebSockets open:
     os: string;
     arch: string;
     rootDir: string;
+    workspaces?: Array<{ name: string; path: string }>;
     agentVersion: string;
     connectedAt: string;
   }
@@ -244,7 +245,7 @@ If the same `device_id` reconnects while an older stale WebSocket is still attac
 | :--- | :--- |
 | **Prompt Injection forcing silent destructive action** | All mutating/execution tools (`write`, `edit`, `bash`, `bash_cancel`) ALWAYS declare honest `readOnlyHint: false, destructiveHint: true` annotations (never spoofed) and require a visible `reason` + explicit target arguments. Additionally, the optional BYOK 3-state Gemini AI Auto-Reviewer (`worker/src/reviewer.ts`) isolates untrusted tool arguments in `<untrusted_tool_call>` blocks, blocks `deny` verdicts outright, and escalates uncertain (`ask`) calls to out-of-band authenticated Web approval (`/approvals/<id>`, bound to exact `device_id + tool + canonicalExecArgsHash`) that prompt injection cannot forge. |
 | **Stored BYOK Gemini API key exposure** | User-provided Gemini API keys are encrypted before SQLite storage with AES-256-GCM (256-bit key derived from `SESSION_SECRET` via HKDF-SHA256, fresh 96-bit IV per save, AAD bound to the per-user DO ID), never echoed in API responses or HTML, sent strictly via the `x-goog-api-key` header (never URL query), and redacted from error diagnostics. |
-| **Path traversal / symlink escape outside `--dir`** | Agent resolves `--dir` at startup via `filepath.EvalSymlinks`. Every target path is joined/resolved, canonicalized with `EvalSymlinks` (walking up to the nearest existing ancestor for not-yet-created paths in `write`), and verified with `filepath.Rel(root, target)` ensuring no `..` prefix. |
+| **Path traversal / symlink escape outside `--dir`** | Agent resolves every `--dir` workspace root at startup via `filepath.EvalSymlinks` into an independent `PathGuard` inside `MultiPathGuard`. Every target path (via `workspace`, `<workspace>/<subpath>`, default root, or absolute path) is canonicalized with `EvalSymlinks` (walking up to the nearest existing ancestor and following dangling symlinks for `write`) and verified with `filepath.Rel(root, target)` ensuring no `..` prefix or sibling-prefix confusion (e.g., `/tmp/a` vs `/tmp/ab`). |
 | **Cloud data breach exposing user code / shell output** | Cloud gateway performs in-memory relay only and persists zero tool invocation logs. Worker logs are structured JSON containing operational metadata only (never tool arguments, paths, file contents, or results). |
 | **Stolen or leaked device token** | Per-machine 256-bit random tokens; D1 stores only `SHA-256` hash (`crypto.subtle.digest`); constant-time comparisons for secrets; instant per-device revocation closes active WSS immediately. |
 | **Memory exhaustion / Context flooding** | Agent enforces `65536`-byte UTF-8-safe output truncation on every tool and a `1 MiB` max write payload; Gateway validates frame sizes before parsing. |

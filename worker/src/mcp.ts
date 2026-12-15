@@ -32,6 +32,7 @@ export const MAX_MCP_BATCH_SIZE = 20;
 const utf8Encoder = new TextEncoder();
 
 const machineSchema = z.string().min(1).optional();
+const workspaceSchema = z.string().min(1).optional();
 const reasonSchema = z.string().min(1);
 const approvalIdSchema = z.string().min(1).max(128).optional();
 
@@ -40,6 +41,7 @@ const TOOL_ARG_SCHEMAS: Record<ToolName, z.ZodType<ToolArgs>> = {
   read: z
     .object({
       path: z.string().min(1),
+      workspace: workspaceSchema,
       offset: z.number().int().min(1).optional(),
       limit: z.number().int().min(1).max(2000).optional(),
       machine: machineSchema,
@@ -49,6 +51,7 @@ const TOOL_ARG_SCHEMAS: Record<ToolName, z.ZodType<ToolArgs>> = {
     .object({
       pattern: z.string().min(1),
       path: z.string().optional(),
+      workspace: workspaceSchema,
       max_results: z.number().int().min(1).max(1000).optional(),
       machine: machineSchema,
     })
@@ -57,6 +60,7 @@ const TOOL_ARG_SCHEMAS: Record<ToolName, z.ZodType<ToolArgs>> = {
     .object({
       pattern: z.string().min(1),
       path: z.string().optional(),
+      workspace: workspaceSchema,
       glob: z.string().optional(),
       case_insensitive: z.boolean().optional(),
       literal: z.boolean().optional(),
@@ -85,6 +89,7 @@ const TOOL_ARG_SCHEMAS: Record<ToolName, z.ZodType<ToolArgs>> = {
   write: z
     .object({
       path: z.string().min(1),
+      workspace: workspaceSchema,
       content: z.string(),
       create_dirs: z.boolean().optional(),
       reason: reasonSchema,
@@ -95,6 +100,7 @@ const TOOL_ARG_SCHEMAS: Record<ToolName, z.ZodType<ToolArgs>> = {
   edit: z
     .object({
       path: z.string().min(1),
+      workspace: workspaceSchema,
       old_string: z.string().min(1),
       new_string: z.string(),
       replace_all: z.boolean().optional(),
@@ -107,6 +113,7 @@ const TOOL_ARG_SCHEMAS: Record<ToolName, z.ZodType<ToolArgs>> = {
     .object({
       command: z.string().min(1).max(MAX_BASH_COMMAND_CHARS),
       cwd: z.string().optional(),
+      workspace: workspaceSchema,
       wait_sec: z.number().int().min(1).max(MAX_BASH_WAIT_SEC).optional(),
       max_runtime_sec: z.number().int().min(1).max(MAX_BASH_MAX_RUNTIME_SEC).optional(),
       reason: reasonSchema,
@@ -170,7 +177,8 @@ function truncatePreview(text: string, maxChars = MAX_APPROVAL_PREVIEW_CHARS): {
 
 /**
  * Computes a deterministic SHA-256 hash over all execution-affecting arguments
- * (excluding routing `machine`, `approval_id`, and human prose `reason`),
+ * (including `workspace`, `path`, `cwd`, `command`, `content`, etc., while
+ * excluding routing `machine`, `approval_id`, and human prose `reason`),
  * binding an approval strictly to the exact operation to prevent tampering.
  */
 export async function computeExecArgsHash(
@@ -192,11 +200,18 @@ function computeSessionAllowScope(
   args: ToolArgs,
   machineName: string,
 ): { scopeKey: string; scopeLabel: string } {
+  const ws =
+    typeof args.workspace === "string" && args.workspace.trim().length > 0
+      ? args.workspace.trim()
+      : "";
+  const wsKeySuffix = ws ? `@${ws}` : "";
+  const targetLabel = ws ? `${machineName} / ${ws}` : machineName;
+
   if (tool === "write") {
-    return { scopeKey: "write", scopeLabel: `write (${machineName})` };
+    return { scopeKey: `write${wsKeySuffix}`, scopeLabel: `write (${targetLabel})` };
   }
   if (tool === "edit") {
-    return { scopeKey: "edit", scopeLabel: `edit (${machineName})` };
+    return { scopeKey: `edit${wsKeySuffix}`, scopeLabel: `edit (${targetLabel})` };
   }
   if (tool === "bash_cancel") {
     return { scopeKey: "bash_cancel", scopeLabel: `bash_cancel (${machineName})` };
@@ -216,13 +231,16 @@ function computeSessionAllowScope(
     return { scopeKey: "", scopeLabel: "" };
   }
   return {
-    scopeKey: `bash:${baseCmd.toLowerCase()}`,
-    scopeLabel: `bash: ${baseCmd} (${machineName})`,
+    scopeKey: `bash:${baseCmd.toLowerCase()}${wsKeySuffix}`,
+    scopeLabel: `bash: ${baseCmd} (${targetLabel})`,
   };
 }
 
 function buildApprovalSummary(tool: ReviewedToolName, args: ToolArgs): PendingApprovalSummary {
   const summary: PendingApprovalSummary = {};
+  if (typeof args.workspace === "string" && args.workspace.trim().length > 0) {
+    summary.workspace = args.workspace.trim().slice(0, 128);
+  }
   if (typeof args.reason === "string") {
     summary.reason = args.reason.slice(0, 400);
   }

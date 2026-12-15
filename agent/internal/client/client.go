@@ -77,21 +77,22 @@ type Shutdowner interface {
 
 // Options configures the outbound Agent WebSocket client.
 type Options struct {
-	GatewayURL        string
-	DeviceID          string
-	DeviceToken       string
-	DeviceName        string
-	RootDir           string
-	AgentVersion      string
-	HeartbeatInterval time.Duration
-	PingTimeout       time.Duration
-	HandshakeTimeout  time.Duration
+	GatewayURL         string
+	DeviceID           string
+	DeviceToken        string
+	DeviceName         string
+	RootDir            string
+	Workspaces         []protocol.WorkspaceInfo
+	AgentVersion       string
+	HeartbeatInterval  time.Duration
+	PingTimeout        time.Duration
+	HandshakeTimeout   time.Duration
 	InitialBackoff     time.Duration
 	MaxBackoff         time.Duration
 	MaxConcurrentCalls int
 	HTTPClient         *http.Client
-	Logger            *slog.Logger
-	Executor          tools.Executor
+	Logger             *slog.Logger
+	Executor           tools.Executor
 	// OnConnected is an optional test/observability hook invoked after hello_ack.
 	OnConnected func(ack protocol.HelloAckFrame)
 }
@@ -296,6 +297,10 @@ func (c *Client) runSession(ctx context.Context, wsURL string) (connected bool, 
 	}()
 
 	// 1. Send hello frame immediately after upgrade.
+	rootDir := c.opts.RootDir
+	if rootDir == "" && len(c.opts.Workspaces) > 0 {
+		rootDir = c.opts.Workspaces[0].Path
+	}
 	hello := protocol.HelloFrame{
 		Type:            protocol.FrameTypeHello,
 		ProtocolVersion: protocol.ProtocolVersion,
@@ -303,7 +308,8 @@ func (c *Client) runSession(ctx context.Context, wsURL string) (connected bool, 
 		Name:            c.opts.DeviceName,
 		OS:              runtime.GOOS,
 		Arch:            runtime.GOARCH,
-		RootDir:         c.opts.RootDir,
+		RootDir:         rootDir,
+		Workspaces:      c.opts.Workspaces,
 		AgentVersion:    c.opts.AgentVersion,
 		Capabilities:    protocol.AgentCapabilities,
 	}

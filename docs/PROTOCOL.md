@@ -47,17 +47,17 @@ Any change to tool schemas, wire frame fields, error codes, or database schemas 
 
 ### 2.2 Tool Inventory & MCP Tool Annotations
 
-| # | Tool Name | Executed By | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` | Requires `reason` | Accepts `machine` |
-| :-: | :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: |
-| 1 | `list_machines` | `UserHubDO` | `true` | `false` | `true` | `false` | No | No |
-| 2 | `read` | Local Agent | `true` | `false` | `true` | `false` | No | Optional |
-| 3 | `glob` | Local Agent | `true` | `false` | `true` | `false` | No | Optional |
-| 4 | `grep` | Local Agent | `true` | `false` | `true` | `false` | No | Optional |
-| 5 | `bash_status` | Local Agent | `true` | `false` | `true` | `false` | No | Optional |
-| 6 | `bash_cancel` | Local Agent (translated to `bash_status(cancel=true)`) | `false` | `true` | `false` | `false` | **Yes** | Optional |
-| 7 | `write` | Local Agent | `false` | `true` | `false` | `false` | **Yes** | Optional |
-| 8 | `edit` | Local Agent | `false` | `true` | `false` | `false` | **Yes** | Optional |
-| 9 | `bash` | Local Agent | `false` | `true` | `false` | `true` | **Yes** | Optional |
+| # | Tool Name | Executed By | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` | Requires `reason` | Accepts `machine` | Accepts `workspace` |
+| :-: | :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| 1 | `list_machines` | `UserHubDO` | `true` | `false` | `true` | `false` | No | No | No |
+| 2 | `read` | Local Agent | `true` | `false` | `true` | `false` | No | Optional | Optional |
+| 3 | `glob` | Local Agent | `true` | `false` | `true` | `false` | No | Optional | Optional |
+| 4 | `grep` | Local Agent | `true` | `false` | `true` | `false` | No | Optional | Optional |
+| 5 | `bash_status` | Local Agent | `true` | `false` | `true` | `false` | No | Optional | No |
+| 6 | `bash_cancel` | Local Agent (translated to `bash_status(cancel=true)`) | `false` | `true` | `false` | `false` | **Yes** | Optional | No |
+| 7 | `write` | Local Agent | `false` | `true` | `false` | `false` | **Yes** | Optional | Optional |
+| 8 | `edit` | Local Agent | `false` | `true` | `false` | `false` | **Yes** | Optional | Optional |
+| 9 | `bash` | Local Agent | `false` | `true` | `false` | `true` | **Yes** | Optional | Optional |
 
 #### Honest Static Tool Annotations (`tools/list`)
 
@@ -86,7 +86,7 @@ All MCP `tools/call` responses return standard MCP `CallToolResult`:
 When an error occurs, `isError` is `true` and `content[0].text` starts with `[ERROR_CODE] <human-readable message>`.
 
 #### 1) `list_machines`
-Lists all machines registered to the authenticated user, along with online status, default flag, OS/arch, and root directory.
+Lists all machines registered to the authenticated user, along with online status, default flag, OS/arch, primary `root_dir`, and all authorized `workspaces`.
 
 - **Input Schema**:
   ```json
@@ -107,7 +107,11 @@ Lists all machines registered to the authenticated user, along with online statu
         "is_default": true,
         "os": "darwin",
         "arch": "arm64",
-        "root_dir": "/Users/alice/workspace",
+        "root_dir": "/Users/alice/repos/api",
+        "workspaces": [
+          { "name": "api", "path": "/Users/alice/repos/api" },
+          { "name": "web", "path": "/Users/alice/repos/web" }
+        ],
         "agent_version": "0.1.0",
         "connected_at": "2026-12-14T15:00:00Z",
         "last_seen_at": "2026-12-14T15:00:00Z"
@@ -116,15 +120,22 @@ Lists all machines registered to the authenticated user, along with online statu
   }
   ```
 
+> **Multi-Workspace Path Addressing** (`read`, `glob`, `grep`, `write`, `edit`, `bash`):
+> - Pass `workspace` to address a specific workspace by name (from `list_machines.machines[].workspaces`).
+> - Pass an **absolute path** (without `workspace`) to automatically match and verify containment in the owning authorized workspace.
+> - Pass a **relative path** (without `workspace`): single-workspace agents resolve relative to the sole root; multi-workspace agents match `<workspace>/<subpath>` (or `<workspace>`) first (rejecting ambiguity if the default workspace also contains the same entry) and otherwise fall back to the primary/default workspace (first `--dir`).
+> - `computeExecArgsHash` covers `workspace` along with all execution-affecting parameters to prevent approval tampering.
+
 #### 2) `read`
-Reads a UTF-8 text file within the agent's `--dir` boundary with 1-based line pagination.
+Reads a UTF-8 text file within the agent's allowed `--dir` workspace boundary with 1-based line pagination.
 
 - **Input Schema**:
   ```json
   {
     "type": "object",
     "properties": {
-      "path": { "type": "string", "minLength": 1, "description": "File path relative to agent --dir (or absolute path within --dir)." },
+      "path": { "type": "string", "minLength": 1, "description": "File path relative to workspace, '<workspace>/<subpath>', or absolute path within an allowed --dir." },
+      "workspace": { "type": "string", "minLength": 1, "description": "Optional authorized workspace name (from list_machines)." },
       "offset": { "type": "integer", "minimum": 1, "default": 1, "description": "1-based starting line number." },
       "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "default": 200, "description": "Maximum number of lines to return." },
       "machine": { "type": "string", "minLength": 1, "description": "Optional target machine name or device_id." }
@@ -145,7 +156,8 @@ Finds files matching a glob pattern within `--dir`.
     "type": "object",
     "properties": {
       "pattern": { "type": "string", "minLength": 1, "description": "Glob pattern supporting *, **, ?, and {a,b}." },
-      "path": { "type": "string", "description": "Optional subdirectory relative to --dir (defaults to '.')." },
+      "path": { "type": "string", "description": "Optional subdirectory relative to workspace, '<workspace>/<subpath>', or absolute path (defaults to '.')." },
+      "workspace": { "type": "string", "minLength": 1, "description": "Optional authorized workspace name (from list_machines)." },
       "max_results": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200, "description": "Maximum file paths to return." },
       "machine": { "type": "string", "minLength": 1, "description": "Optional target machine name or device_id." }
     },
@@ -164,7 +176,8 @@ Searches text files inside `--dir` using Go RE2 regular expressions or literal s
     "type": "object",
     "properties": {
       "pattern": { "type": "string", "minLength": 1, "description": "Regular expression (RE2) or literal substring when literal=true." },
-      "path": { "type": "string", "description": "Optional file or subdirectory relative to --dir (defaults to '.')." },
+      "path": { "type": "string", "description": "Optional file or subdirectory relative to workspace, '<workspace>/<subpath>', or absolute path (defaults to '.')." },
+      "workspace": { "type": "string", "minLength": 1, "description": "Optional authorized workspace name (from list_machines)." },
       "glob": { "type": "string", "description": "Optional filename glob filter (e.g. '*.go', '*.ts')." },
       "case_insensitive": { "type": "boolean", "default": false, "description": "Case-insensitive matching." },
       "literal": { "type": "boolean", "default": false, "description": "Treat pattern as a literal string rather than regex." },
@@ -186,7 +199,8 @@ Creates or atomically overwrites a UTF-8 text file within `--dir`. Triggers Gemi
   {
     "type": "object",
     "properties": {
-      "path": { "type": "string", "minLength": 1, "description": "Target file path within --dir." },
+      "path": { "type": "string", "minLength": 1, "description": "Target file path within an allowed --dir workspace." },
+      "workspace": { "type": "string", "minLength": 1, "description": "Optional authorized workspace name (from list_machines)." },
       "content": { "type": "string", "description": "Complete UTF-8 file content to write (max 1 MiB)." },
       "create_dirs": { "type": "boolean", "default": true, "description": "Create missing parent directories within --dir." },
       "reason": { "type": "string", "minLength": 1, "description": "Brief explanation shown to the user in Gemini's confirmation prompt." },
@@ -206,7 +220,8 @@ Performs exact substring replacement in an existing file within `--dir` and retu
   {
     "type": "object",
     "properties": {
-      "path": { "type": "string", "minLength": 1, "description": "Target file path within --dir." },
+      "path": { "type": "string", "minLength": 1, "description": "Target file path within an allowed --dir workspace." },
+      "workspace": { "type": "string", "minLength": 1, "description": "Optional authorized workspace name (from list_machines)." },
       "old_string": { "type": "string", "minLength": 1, "description": "Exact existing text to replace." },
       "new_string": { "type": "string", "description": "Replacement text." },
       "replace_all": { "type": "boolean", "default": false, "description": "Replace all occurrences; when false, fails if old_string is not unique." },
@@ -229,7 +244,8 @@ Executes a shell command inside `--dir`. Waits synchronously up to `wait_sec` (d
     "type": "object",
     "properties": {
       "command": { "type": "string", "minLength": 1, "description": "Shell command to execute." },
-      "cwd": { "type": "string", "description": "Working directory relative to --dir (defaults to --dir)." },
+      "cwd": { "type": "string", "description": "Working directory relative to workspace, '<workspace>/<subpath>', or absolute path inside an allowed --dir (defaults to workspace root)." },
+      "workspace": { "type": "string", "minLength": 1, "description": "Optional authorized workspace name (from list_machines)." },
       "wait_sec": { "type": "integer", "minimum": 1, "maximum": 20, "default": 15, "description": "Synchronous wait window in seconds before returning a background job_id." },
       "max_runtime_sec": { "type": "integer", "minimum": 1, "maximum": 1800, "default": 300, "description": "Hard wall-clock kill limit for the command." },
       "reason": { "type": "string", "minLength": 1, "description": "Brief explanation shown to the user in Gemini's confirmation prompt." },
@@ -302,7 +318,7 @@ To avoid waking a hibernated `UserHubDO`, heartbeats MUST be exact plain-text We
 Every JSON text frame has a top-level string `type` discriminator.
 
 #### 1) `hello` (Agent → Gateway)
-Sent immediately after WebSocket open.
+Sent immediately after WebSocket open. `workspaces` is optional for backward compatibility with older single-root Agents (when omitted, `UserHubDO` synthesizes a single workspace entry from `root_dir`).
 
 ```json
 {
@@ -311,7 +327,11 @@ Sent immediately after WebSocket open.
   "name": "macbook",
   "os": "darwin",
   "arch": "arm64",
-  "root_dir": "/Users/alice/workspace",
+  "root_dir": "/Users/alice/repos/api",
+  "workspaces": [
+    { "name": "api", "path": "/Users/alice/repos/api" },
+    { "name": "web", "path": "/Users/alice/repos/web" }
+  ],
   "agent_version": "0.1.0",
   "capabilities": ["read", "glob", "grep", "write", "edit", "bash", "bash_status"]
 }
@@ -597,6 +617,7 @@ CREATE TABLE IF NOT EXISTS machines (
   os TEXT,
   arch TEXT,
   root_dir TEXT,
+  workspaces_json TEXT,
   agent_version TEXT,
   online INTEGER NOT NULL DEFAULT 0 CHECK (online IN (0, 1)),
   connected_at TEXT,

@@ -124,17 +124,24 @@ type FrameEnvelope struct {
 	Type string `json:"type"`
 }
 
+// WorkspaceInfo describes an authorized workspace directory exposed by the Agent.
+type WorkspaceInfo struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
 // HelloFrame is sent by the Agent immediately after WebSocket upgrade.
 type HelloFrame struct {
-	Type            string     `json:"type"`
-	ProtocolVersion int        `json:"protocol_version"`
-	DeviceID        string     `json:"device_id,omitempty"`
-	Name            string     `json:"name"`
-	OS              string     `json:"os"`
-	Arch            string     `json:"arch"`
-	RootDir         string     `json:"root_dir"`
-	AgentVersion    string     `json:"agent_version"`
-	Capabilities    []ToolName `json:"capabilities"`
+	Type            string          `json:"type"`
+	ProtocolVersion int             `json:"protocol_version"`
+	DeviceID        string          `json:"device_id,omitempty"`
+	Name            string          `json:"name"`
+	OS              string          `json:"os"`
+	Arch            string          `json:"arch"`
+	RootDir         string          `json:"root_dir"`
+	Workspaces      []WorkspaceInfo `json:"workspaces,omitempty"`
+	AgentVersion    string          `json:"agent_version"`
+	Capabilities    []ToolName      `json:"capabilities"`
 }
 
 // HelloAckFrame is returned by UserHubDO once the session is registered.
@@ -192,15 +199,17 @@ type ErrorFrame struct {
 // ============================================================================
 
 type ReadArgs struct {
-	Path    string `json:"path"`
-	Offset  int    `json:"offset,omitempty"`
-	Limit   int    `json:"limit,omitempty"`
-	Machine string `json:"machine,omitempty"`
+	Path      string `json:"path"`
+	Workspace string `json:"workspace,omitempty"`
+	Offset    int    `json:"offset,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+	Machine   string `json:"machine,omitempty"`
 }
 
 type GlobArgs struct {
 	Pattern    string `json:"pattern"`
 	Path       string `json:"path,omitempty"`
+	Workspace  string `json:"workspace,omitempty"`
 	MaxResults int    `json:"max_results,omitempty"`
 	Machine    string `json:"machine,omitempty"`
 }
@@ -208,6 +217,7 @@ type GlobArgs struct {
 type GrepArgs struct {
 	Pattern         string `json:"pattern"`
 	Path            string `json:"path,omitempty"`
+	Workspace       string `json:"workspace,omitempty"`
 	Glob            string `json:"glob,omitempty"`
 	CaseInsensitive bool   `json:"case_insensitive,omitempty"`
 	Literal         bool   `json:"literal,omitempty"`
@@ -218,6 +228,7 @@ type GrepArgs struct {
 
 type WriteArgs struct {
 	Path       string `json:"path"`
+	Workspace  string `json:"workspace,omitempty"`
 	Content    string `json:"content"`
 	CreateDirs *bool  `json:"create_dirs,omitempty"`
 	Reason     string `json:"reason"`
@@ -226,6 +237,7 @@ type WriteArgs struct {
 
 type EditArgs struct {
 	Path       string `json:"path"`
+	Workspace  string `json:"workspace,omitempty"`
 	OldString  string `json:"old_string"`
 	NewString  string `json:"new_string"`
 	ReplaceAll bool   `json:"replace_all,omitempty"`
@@ -236,6 +248,7 @@ type EditArgs struct {
 type BashArgs struct {
 	Command       string `json:"command"`
 	Cwd           string `json:"cwd,omitempty"`
+	Workspace     string `json:"workspace,omitempty"`
 	WaitSec       int    `json:"wait_sec,omitempty"`
 	MaxRuntimeSec int    `json:"max_runtime_sec,omitempty"`
 	Reason        string `json:"reason"`

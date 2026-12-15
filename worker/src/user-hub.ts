@@ -38,12 +38,15 @@ import {
   type ToolName,
   type ToolResultFrame,
   type UserSettingsPublic,
+  type WorkspaceInfo,
 } from "./protocol";
 
 const MAX_INCOMING_FRAME_BYTES = 2 * 1024 * 1024; // 2 MiB defensive frame cap
 const MAX_MACHINE_NAME_LENGTH = 64;
 const MAX_META_SHORT_LENGTH = 32;
 const MAX_ROOT_DIR_LENGTH = 512;
+const MAX_WORKSPACES_PER_MACHINE = 64;
+const MAX_WORKSPACE_NAME_LENGTH = 64;
 
 const utf8Encoder = new TextEncoder();
 
@@ -58,6 +61,57 @@ function sanitizeMeta(value: unknown, maxLen: number): string | undefined {
   return cleaned.slice(0, maxLen);
 }
 
+function deriveWorkspaceNameFromPath(dirPath: string): string {
+  const trimmed = dirPath.replace(/[\\/]+$/, "");
+  if (!trimmed) {
+    return "root";
+  }
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  const base = parts[parts.length - 1] ?? "";
+  const cleaned = base
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .trim()
+    .slice(0, MAX_WORKSPACE_NAME_LENGTH);
+  return cleaned || "root";
+}
+
+function sanitizeWorkspaces(
+  raw: unknown,
+  fallbackRootDir?: string,
+): WorkspaceInfo[] | undefined {
+  const out: WorkspaceInfo[] = [];
+  const usedNames = new Set<string>();
+
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (out.length >= MAX_WORKSPACES_PER_MACHINE) break;
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const obj = item as { name?: unknown; path?: unknown };
+      const path = sanitizeMeta(obj.path, MAX_ROOT_DIR_LENGTH);
+      if (!path) continue;
+      const rawName = sanitizeMeta(obj.name, MAX_WORKSPACE_NAME_LENGTH);
+      const baseName =
+        rawName && rawName !== "." && rawName !== ".." && !/[\\/]/.test(rawName)
+          ? rawName
+          : deriveWorkspaceNameFromPath(path);
+      let name = baseName;
+      for (let suffix = 2; usedNames.has(name); suffix++) {
+        name = `${baseName}-${suffix}`.slice(0, MAX_WORKSPACE_NAME_LENGTH);
+      }
+      usedNames.add(name);
+      out.push({ name, path });
+    }
+  }
+
+  if (out.length > 0) {
+    return out;
+  }
+  if (fallbackRootDir) {
+    return [{ name: deriveWorkspaceNameFromPath(fallbackRootDir), path: fallbackRootDir }];
+  }
+  return undefined;
+}
+
 export interface MachineSocketAttachment {
   deviceId: string;
   userId: string;
@@ -65,6 +119,7 @@ export interface MachineSocketAttachment {
   os?: string;
   arch?: string;
   rootDir?: string;
+  workspaces?: WorkspaceInfo[];
   agentVersion?: string;
   connectedAt: string;
 }
@@ -77,6 +132,7 @@ interface MachineRow {
   os: string | null;
   arch: string | null;
   root_dir: string | null;
+  workspaces_json: string | null;
   agent_version: string | null;
   online: number;
   connected_at: string | null;
@@ -208,6 +264,7 @@ export interface UpsertMachineInput {
   os?: string;
   arch?: string;
   root_dir?: string;
+  workspaces?: WorkspaceInfo[];
   agent_version?: string;
   online?: boolean;
   connected_at?: string;
@@ -277,6 +334,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
         os TEXT,
         arch TEXT,
         root_dir TEXT,
+        workspaces_json TEXT,
         agent_version TEXT,
         online INTEGER NOT NULL DEFAULT 0 CHECK (online IN (0, 1)),
         connected_at TEXT,
@@ -346,6 +404,14 @@ export class UserHubDO extends DurableObject<TetherEnv> {
         "ALTER TABLE user_settings ADD COLUMN reviewer_error_policy TEXT NOT NULL DEFAULT 'ask'",
       );
     }
+
+    // Idempotently backfill workspaces_json column on pre-existing machines tables.
+    const machineCols = this.ctx.storage.sql
+      .exec<{ name: string }>("PRAGMA table_info(machines)")
+      .toArray();
+    if (!machineCols.some((c) => c.name === "workspaces_json")) {
+      this.ctx.storage.sql.exec("ALTER TABLE machines ADD COLUMN workspaces_json TEXT");
+    }
   }
 
   /**
@@ -410,6 +476,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       sanitizeMeta(deviceName, MAX_MACHINE_NAME_LENGTH) ||
       sanitizeMeta(existingRow?.name, MAX_MACHINE_NAME_LENGTH) ||
       "machine";
+    const existingWorkspaces = existingRow ? this.parseRowWorkspaces(existingRow) : undefined;
     const attachment: MachineSocketAttachment = {
       deviceId,
       userId,
@@ -417,6 +484,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       os: sanitizeMeta(os, MAX_META_SHORT_LENGTH) ?? existingRow?.os ?? undefined,
       arch: sanitizeMeta(arch, MAX_META_SHORT_LENGTH) ?? existingRow?.arch ?? undefined,
       rootDir: sanitizeMeta(existingRow?.root_dir, MAX_ROOT_DIR_LENGTH),
+      workspaces: existingWorkspaces,
       agentVersion:
         sanitizeMeta(agentVersion, MAX_META_SHORT_LENGTH) ?? existingRow?.agent_version ?? undefined,
       connectedAt: now,
@@ -458,17 +526,23 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       this.ctx.storage.sql.exec("UPDATE machines SET is_default = 0 WHERE is_default = 1");
     }
 
+    const nextWorkspacesJson =
+      input.workspaces !== undefined
+        ? JSON.stringify(input.workspaces)
+        : (existing?.workspaces_json ?? null);
+
     this.ctx.storage.sql.exec(
       `INSERT INTO machines (
-        device_id, name, is_default, os, arch, root_dir, agent_version,
+        device_id, name, is_default, os, arch, root_dir, workspaces_json, agent_version,
         online, connected_at, last_seen_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(device_id) DO UPDATE SET
         name = excluded.name,
         is_default = excluded.is_default,
         os = COALESCE(excluded.os, machines.os),
         arch = COALESCE(excluded.arch, machines.arch),
         root_dir = COALESCE(excluded.root_dir, machines.root_dir),
+        workspaces_json = COALESCE(excluded.workspaces_json, machines.workspaces_json),
         agent_version = COALESCE(excluded.agent_version, machines.agent_version),
         online = excluded.online,
         connected_at = COALESCE(excluded.connected_at, machines.connected_at),
@@ -480,6 +554,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       input.os ?? existing?.os ?? null,
       input.arch ?? existing?.arch ?? null,
       input.root_dir ?? existing?.root_dir ?? null,
+      nextWorkspacesJson,
       input.agent_version ?? existing?.agent_version ?? null,
       online ? 1 : 0,
       input.connected_at ?? existing?.connected_at ?? null,
@@ -1507,7 +1582,9 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       "machine";
     const os = sanitizeMeta(frame.os, MAX_META_SHORT_LENGTH) ?? attachment.os;
     const arch = sanitizeMeta(frame.arch, MAX_META_SHORT_LENGTH) ?? attachment.arch;
-    const rootDir = sanitizeMeta(frame.root_dir, MAX_ROOT_DIR_LENGTH) ?? attachment.rootDir;
+    const rawRootDir = sanitizeMeta(frame.root_dir, MAX_ROOT_DIR_LENGTH) ?? attachment.rootDir;
+    const workspaces = sanitizeWorkspaces(frame.workspaces, rawRootDir);
+    const rootDir = rawRootDir ?? workspaces?.[0]?.path;
     const agentVersion =
       sanitizeMeta(frame.agent_version, MAX_META_SHORT_LENGTH) ?? attachment.agentVersion;
 
@@ -1517,6 +1594,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       os,
       arch,
       rootDir,
+      workspaces,
       agentVersion,
     };
     ws.serializeAttachment(updatedAttachment);
@@ -1528,6 +1606,7 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       os,
       arch,
       root_dir: rootDir,
+      workspaces,
       agent_version: agentVersion,
       online: true,
       connected_at: attachment.connectedAt,
@@ -1867,7 +1946,20 @@ export class UserHubDO extends DurableObject<TetherEnv> {
     }
   }
 
+  private parseRowWorkspaces(row: MachineRow): WorkspaceInfo[] | undefined {
+    const fallbackRoot = row.root_dir ?? undefined;
+    if (row.workspaces_json) {
+      try {
+        return sanitizeWorkspaces(JSON.parse(row.workspaces_json), fallbackRoot);
+      } catch {
+        return sanitizeWorkspaces(undefined, fallbackRoot);
+      }
+    }
+    return sanitizeWorkspaces(undefined, fallbackRoot);
+  }
+
   private rowToMachineInfo(row: MachineRow): MachineInfo {
+    const workspaces = this.parseRowWorkspaces(row);
     return {
       device_id: row.device_id,
       name: row.name,
@@ -1875,7 +1967,8 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       is_default: row.is_default === 1,
       os: row.os ?? undefined,
       arch: row.arch ?? undefined,
-      root_dir: row.root_dir ?? undefined,
+      root_dir: row.root_dir ?? workspaces?.[0]?.path,
+      workspaces,
       agent_version: row.agent_version ?? undefined,
       connected_at: row.connected_at ?? undefined,
       last_seen_at: row.last_seen_at ?? undefined,

@@ -51,11 +51,11 @@ func (e *LocalExecutor) execWrite(ctx context.Context, raw map[string]any) (tool
 		createDirs = *args.CreateDirs
 	}
 
-	resolved, err := e.guard.ResolveForWrite(args.Path)
+	resolved, ws, err := e.guard.ResolveForWrite(args.Workspace, args.Path)
 	if err != nil {
 		return toolOutput{}, err
 	}
-	if resolved == e.guard.Root() {
+	if resolved == ws.Path {
 		return toolOutput{}, &protocol.ProtocolError{
 			Code:    protocol.ErrInvalidArgument,
 			Message: "cannot write to root directory itself",
@@ -64,12 +64,12 @@ func (e *LocalExecutor) execWrite(ctx context.Context, raw map[string]any) (tool
 
 	parentDir := filepath.Dir(resolved)
 	if createDirs {
-		parentDir, err = e.guard.MkdirAll(parentDir)
+		parentDir, err = ws.Guard.MkdirAll(parentDir)
 		if err != nil {
 			return toolOutput{}, err
 		}
 	} else {
-		parentDir, err = e.guard.ResolveExisting(parentDir)
+		parentDir, err = ws.Guard.ResolveExisting(parentDir)
 		if err != nil {
 			return toolOutput{}, err
 		}
@@ -87,7 +87,7 @@ func (e *LocalExecutor) execWrite(ctx context.Context, raw map[string]any) (tool
 
 	targetPath := filepath.Join(parentDir, filepath.Base(resolved))
 	// Re-verify final target after parent creation (guards against symlinks at target itself).
-	if _, err := e.guard.ResolveForWrite(targetPath); err != nil {
+	if _, err := ws.Guard.ResolveForWrite(targetPath); err != nil {
 		return toolOutput{}, err
 	}
 
@@ -101,8 +101,8 @@ func (e *LocalExecutor) execWrite(ctx context.Context, raw map[string]any) (tool
 			}
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			// Ensure existing symlink target stays inside root.
-			realTarget, evalErr := e.guard.ResolveForWrite(targetPath)
+			// Ensure existing symlink target stays inside workspace root.
+			realTarget, evalErr := ws.Guard.ResolveForWrite(targetPath)
 			if evalErr != nil {
 				return toolOutput{}, evalErr
 			}
@@ -129,7 +129,7 @@ func (e *LocalExecutor) execWrite(ctx context.Context, raw map[string]any) (tool
 		return toolOutput{}, mapOSError(err, args.Path)
 	}
 
-	relPath := e.guard.RelPath(targetPath)
+	relPath := e.guard.FormatPath(ws, targetPath)
 	action := "Wrote"
 	if created {
 		action = "Created"

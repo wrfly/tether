@@ -290,9 +290,9 @@ func (g *PathGuard) isWithinRoot(resolved string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// LocalExecutor executes all 7 local Tether tools confined to a PathGuard.
+// LocalExecutor executes all 7 local Tether tools confined to a MultiPathGuard.
 type LocalExecutor struct {
-	guard *PathGuard
+	guard *MultiPathGuard
 	jobs  *JobManager
 }
 
@@ -301,9 +301,14 @@ type LocalExecutorOptions struct {
 	JobManagerOptions JobManagerOptions
 }
 
-// NewLocalExecutor constructs a LocalExecutor rooted at dir.
+// NewLocalExecutor constructs a LocalExecutor rooted at a single dir.
 func NewLocalExecutor(dir string, opts ...LocalExecutorOptions) (*LocalExecutor, error) {
-	guard, err := NewPathGuard(dir)
+	return NewLocalExecutorWithWorkspaces([]WorkspaceSpec{{Path: dir}}, opts...)
+}
+
+// NewLocalExecutorWithWorkspaces constructs a LocalExecutor confined to one or more workspaces.
+func NewLocalExecutorWithWorkspaces(specs []WorkspaceSpec, opts ...LocalExecutorOptions) (*LocalExecutor, error) {
+	guard, err := NewMultiPathGuard(specs...)
 	if err != nil {
 		return nil, err
 	}
@@ -317,9 +322,14 @@ func NewLocalExecutor(dir string, opts ...LocalExecutorOptions) (*LocalExecutor,
 	}, nil
 }
 
-// Root returns the canonical root directory enforced by this executor.
+// Root returns the canonical primary (first) root directory enforced by this executor.
 func (e *LocalExecutor) Root() string {
 	return e.guard.Root()
+}
+
+// Workspaces returns all canonical authorized workspaces enforced by this executor.
+func (e *LocalExecutor) Workspaces() []protocol.WorkspaceInfo {
+	return e.guard.Workspaces()
 }
 
 // Jobs returns the underlying JobManager (useful for inspection and tests).

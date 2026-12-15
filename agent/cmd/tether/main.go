@@ -122,18 +122,44 @@ func runLogin(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// dirListFlag supports repeating --dir (optionally with name=path aliases).
+type dirListFlag []string
+
+func (d *dirListFlag) String() string {
+	if len(*d) == 0 {
+		return "."
+	}
+	return strings.Join(*d, ", ")
+}
+
+func (d *dirListFlag) Set(value string) error {
+	if strings.TrimSpace(value) == "" {
+		return errors.New("--dir value must not be empty")
+	}
+	*d = append(*d, value)
+	return nil
+}
+
+func formatWorkspaceSummary(workspaces []protocol.WorkspaceInfo) string {
+	parts := make([]string, len(workspaces))
+	for i, ws := range workspaces {
+		parts[i] = fmt.Sprintf("%s=%s", ws.Name, ws.Path)
+	}
+	return strings.Join(parts, ", ")
+}
+
 func runUp(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	var (
-		dir        string
+		dirs       dirListFlag
 		name       string
 		serverURL  string
 		gatewayURL string
 		cfgFlag    string
 	)
-	fs.StringVar(&dir, "dir", ".", "Allowed root directory for local tools (use / to allow entire filesystem)")
+	fs.Var(&dirs, "dir", "Allowed workspace directory (repeatable; optional name=path alias; defaults to '.', use / for full filesystem)")
 	fs.StringVar(&name, "name", "", "Override machine display name")
 	fs.StringVar(&serverURL, "server", "", "Override Tether Gateway URL (alias for --gateway)")
 	fs.StringVar(&gatewayURL, "gateway", "", "Override Tether Gateway URL")
@@ -161,14 +187,24 @@ func runUp(args []string, stdout, stderr io.Writer) error {
 	targetGateway := firstNonEmpty(serverURL, gatewayURL, os.Getenv(config.EnvGatewayURL), cfg.GatewayURL)
 	targetName := firstNonEmpty(name, cfg.DeviceName)
 
-	exec, err := tools.NewLocalExecutor(dir)
+	specs, err := tools.ParseWorkspaceSpecs(dirs)
 	if err != nil {
-		return fmt.Errorf("initialize workspace root %q: %w", dir, err)
+		return fmt.Errorf("parse --dir: %w", err)
+	}
+	exec, err := tools.NewLocalExecutorWithWorkspaces(specs)
+	if err != nil {
+		return fmt.Errorf("initialize workspace roots: %w", err)
 	}
 
+	workspaces := exec.Workspaces()
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	fmt.Fprintf(stdout, "tether %s starting: machine=%q root=%q gateway=%s\n",
-		Version, targetName, exec.Root(), targetGateway)
+	if len(workspaces) == 1 {
+		fmt.Fprintf(stdout, "tether %s starting: machine=%q root=%q gateway=%s\n",
+			Version, targetName, exec.Root(), targetGateway)
+	} else {
+		fmt.Fprintf(stdout, "tether %s starting: machine=%q workspaces=[%s] gateway=%s\n",
+			Version, targetName, formatWorkspaceSummary(workspaces), targetGateway)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -179,6 +215,7 @@ func runUp(args []string, stdout, stderr io.Writer) error {
 		DeviceToken:  cfg.DeviceToken,
 		DeviceName:   targetName,
 		RootDir:      exec.Root(),
+		Workspaces:   workspaces,
 		AgentVersion: Version,
 		Logger:       logger,
 		Executor:     exec,
@@ -189,7 +226,7 @@ func runUp(args []string, stdout, stderr io.Writer) error {
 func runService(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(stdout, `Usage:
-  tether service install [--dir PATH] [--name NAME] [--gateway URL] [--config PATH]
+  tether service install [--dir [NAME=]PATH]... [--name NAME] [--gateway URL] [--config PATH]
   tether service uninstall
   tether service status`)
 		return nil
@@ -201,13 +238,13 @@ func runService(args []string, stdout, stderr io.Writer) error {
 		fs.SetOutput(stderr)
 
 		var (
-			dir        string
+			dirs       dirListFlag
 			name       string
 			serverURL  string
 			gatewayURL string
 			cfgFlag    string
 		)
-		fs.StringVar(&dir, "dir", ".", "Allowed root directory for the background agent")
+		fs.Var(&dirs, "dir", "Allowed workspace directory for the background agent (repeatable; optional name=path alias; defaults to '.')")
 		fs.StringVar(&name, "name", "", "Override machine display name")
 		fs.StringVar(&serverURL, "server", "", "Override Tether Gateway URL (alias for --gateway)")
 		fs.StringVar(&gatewayURL, "gateway", "", "Override Tether Gateway URL")
@@ -227,15 +264,25 @@ func runService(args []string, stdout, stderr io.Writer) error {
 		if resolved, evalErr := filepath.EvalSymlinks(exePath); evalErr == nil {
 			exePath = resolved
 		}
-		absDir, err := filepath.Abs(dir)
-		if err != nil {
-			return fmt.Errorf("resolve --dir: %w", err)
+
+		rawDirs := []string(dirs)
+		if len(rawDirs) == 0 {
+			rawDirs = []string{"."}
+		}
+		absDirs := make([]string, 0, len(rawDirs))
+		for _, raw := range rawDirs {
+			absArg, err := tools.ResolveAbsWorkspaceArg(raw)
+			if err != nil {
+				return err
+			}
+			absDirs = append(absDirs, absArg)
 		}
 
 		spec := service.Spec{
 			BinaryPath: exePath,
 			Name:       name,
-			Dir:        absDir,
+			Dir:        tools.ExtractDirPath(absDirs[0]),
+			Dirs:       absDirs,
 			GatewayURL: firstNonEmpty(serverURL, gatewayURL),
 			ConfigPath: cfgFlag,
 		}

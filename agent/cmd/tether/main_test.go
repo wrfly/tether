@@ -90,3 +90,27 @@ func TestResolveLoginGatewayURLPrecedence(t *testing.T) {
 		t.Fatalf("server flag mismatch: got %q", got)
 	}
 }
+
+func TestRepeatedDirListFlag(t *testing.T) {
+	var dirs dirListFlag
+	if err := dirs.Set("/tmp/a"); err != nil {
+		t.Fatalf("Set 1: %v", err)
+	}
+	if err := dirs.Set("web=/tmp/b"); err != nil {
+		t.Fatalf("Set 2: %v", err)
+	}
+	if len(dirs) != 2 || dirs[0] != "/tmp/a" || dirs[1] != "web=/tmp/b" {
+		t.Fatalf("unexpected dirListFlag values: %#v", dirs)
+	}
+	if err := dirs.Set("   "); err == nil {
+		t.Fatalf("expected error on blank --dir value")
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"up", "--help"}, &out, &errBuf); err != nil {
+		t.Fatalf("up --help failed: %v", err)
+	}
+	if !strings.Contains(errBuf.String(), "repeatable") {
+		t.Fatalf("expected repeatable --dir help in up --help, got:\n%s", errBuf.String())
+	}
+}

@@ -46,7 +46,7 @@ func (e *LocalExecutor) execEdit(ctx context.Context, raw map[string]any) (toolO
 		}
 	}
 
-	resolved, err := e.guard.ResolveExisting(args.Path)
+	resolved, ws, err := e.guard.ResolveExisting(args.Workspace, args.Path)
 	if err != nil {
 		return toolOutput{}, err
 	}
@@ -148,7 +148,7 @@ func (e *LocalExecutor) execEdit(ctx context.Context, raw map[string]any) (toolO
 		return toolOutput{}, mapOSError(err, args.Path)
 	}
 
-	relPath := e.guard.RelPath(resolved)
+	relPath := e.guard.FormatPath(ws, resolved)
 	diffText := unifiedDiff(relPath, original, updated, 3)
 
 	var b strings.Builder

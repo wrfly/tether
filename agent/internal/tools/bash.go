@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -446,10 +447,20 @@ func (e *LocalExecutor) execBash(ctx context.Context, raw map[string]any) (toolO
 	}
 
 	cwdPath := e.guard.Root()
-	if strings.TrimSpace(args.Cwd) != "" {
-		resolved, err := e.guard.ResolveExisting(args.Cwd)
+	if strings.TrimSpace(args.Cwd) != "" || strings.TrimSpace(args.Workspace) != "" {
+		resolved, _, err := e.guard.ResolveExisting(args.Workspace, args.Cwd)
 		if err != nil {
 			return toolOutput{}, err
+		}
+		cwdInfo, statErr := os.Stat(resolved)
+		if statErr != nil {
+			return toolOutput{}, mapOSError(statErr, args.Cwd)
+		}
+		if !cwdInfo.IsDir() {
+			return toolOutput{}, &protocol.ProtocolError{
+				Code:    protocol.ErrInvalidArgument,
+				Message: fmt.Sprintf("cwd %q is not a directory", args.Cwd),
+			}
 		}
 		cwdPath = resolved
 	}

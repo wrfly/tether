@@ -932,6 +932,20 @@ a.stat-pill:hover { border-color: rgba(79, 140, 255, 0.5); color: var(--text); }
   color: var(--muted);
   line-height: 1.45;
 }
+.device-paths {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.device-ws-name {
+  color: var(--text);
+  font-weight: 500;
+}
+.device-path-more {
+  font-size: 0.78rem;
+  color: var(--muted);
+  opacity: 0.85;
+}
 .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .guide-step {
   display: flex;
@@ -1114,9 +1128,9 @@ export function renderLandingPage(
             </p>
           </div>
           <div>
-            <h3><span class="step-num">3</span>暴露单个工作目录</h3>
+            <h3><span class="step-num">3</span>暴露工作目录</h3>
             <p style="margin-bottom:0;">
-              执行 <code>tether up --dir ./your-project</code>，建立严格限定于该目录的出站 WebSocket 加密隧道。
+              执行 <code>tether up --dir ./your-project</code>（可重复传入多个 <code>--dir</code>），建立严格限定于授权目录内的出站 WebSocket 加密隧道。
             </p>
           </div>
         </div>
@@ -1179,9 +1193,9 @@ export function renderLandingPage(
             </p>
           </div>
           <div>
-            <h3><span class="step-num">3</span>Expose One Workspace</h3>
+            <h3><span class="step-num">3</span>Expose Workspaces</h3>
             <p style="margin-bottom:0;">
-              Run <code>tether up --dir ./your-project</code> to establish an outbound WebSocket tunnel scoped strictly to that directory.
+              Run <code>tether up --dir ./your-project</code> (repeat <code>--dir</code> for multiple folders) to establish an outbound WebSocket tunnel scoped strictly to those directories.
             </p>
           </div>
         </div>
@@ -1885,6 +1899,11 @@ export function renderApprovalDetailPage(
   const riskLabel = isZh ? `风险：${a.ai_risk}` : `Risk: ${a.ai_risk}`;
 
   const detailRows: string[] = [];
+  if (a.summary.workspace) {
+    detailRows.push(
+      `<tr><th>${isZh ? "工作区" : "Workspace"}</th><td><code>${escapeHtml(a.summary.workspace)}</code></td></tr>`,
+    );
+  }
   if (a.summary.path) {
     detailRows.push(
       `<tr><th>${isZh ? "目标路径" : "Target Path"}</th><td><code>${escapeHtml(a.summary.path)}</code></td></tr>`,
@@ -2085,6 +2104,36 @@ function reviewerErrorPolicyLabel(
   return policy === "ask" ? "Escalate to Human (ask)" : "Fail-Closed (deny)";
 }
 
+function renderMachineWorkspacesCell(d: MachineInfo, isZh: boolean): string {
+  const workspaces = d.workspaces && d.workspaces.length > 0 ? d.workspaces : null;
+  if (workspaces && workspaces.length > 1) {
+    const fullTitle = workspaces.map((w) => `${w.name}: ${w.path}`).join("\n");
+    const maxVisible = 3;
+    const visible = workspaces.slice(0, maxVisible);
+    const remaining = workspaces.length - visible.length;
+    const linesHtml = visible
+      .map(
+        (w) =>
+          `<span class="device-path"><span class="device-ws-name">${escapeHtml(w.name)}</span>: ${escapeHtml(w.path)}</span>`,
+      )
+      .join("");
+    const moreHtml =
+      remaining > 0
+        ? `<span class="device-path-more">${
+            isZh
+              ? `+${remaining} 个目录（共 ${workspaces.length} 个）`
+              : `+${remaining} more (${workspaces.length} total)`
+          }</span>`
+        : "";
+    return `<div class="device-paths" title="${escapeHtml(fullTitle)}">${linesHtml}${moreHtml}</div>`;
+  }
+  const singlePath = workspaces?.[0]?.path ?? d.root_dir;
+  if (singlePath) {
+    return `<span class="device-path" title="${escapeHtml(singlePath)}">${escapeHtml(singlePath)}</span>`;
+  }
+  return `<span class="muted">—</span>`;
+}
+
 function renderDashboardDevicesSection(options: {
   publicOrigin: string;
   devices: MachineInfo[];
@@ -2130,9 +2179,7 @@ function renderDashboardDevicesSection(options: {
                     ? `<span class="badge badge-accent">${isZh ? "默认" : "Default"}</span>`
                     : "";
                   const envText = [d.os, d.arch].filter(Boolean).join("/") || "—";
-                  const rootDirHtml = d.root_dir
-                    ? `<span class="device-path" title="${escapeHtml(d.root_dir)}">${escapeHtml(d.root_dir)}</span>`
-                    : `<span class="muted">—</span>`;
+                  const rootDirHtml = renderMachineWorkspacesCell(d, isZh);
                   return `<tr>
                     <td>
                       <div class="device-name"><strong>${escapeHtml(d.name)}</strong>${defaultBadge}</div>
@@ -2325,7 +2372,9 @@ function renderDashboardGuideSection(options: {
   const mcpUrl = `${options.publicOrigin}/mcp`;
   const loginCmd = `tether login --gateway ${options.publicOrigin}`;
   const upCmd = "tether up --dir ./your-project";
+  const upMultiCmd = "tether up --dir api=./api --dir web=./web";
   const serviceCmd = "tether service install --dir ./your-project";
+  const serviceMultiCmd = "tether service install --dir api=./api --dir web=./web";
 
   return `<div class="card">
       <h1 style="font-size: 1.35rem;">${isZh ? "Tether 使用教程" : "Tether Setup Guide"}</h1>
@@ -2380,9 +2429,9 @@ function renderDashboardGuideSection(options: {
     </div>
 
     <div class="card guide-step">
-      <h3><span class="step-num">3</span>${isZh ? "启动代理并暴露单个工作目录" : "Start Agent &amp; Expose a Workspace"}</h3>
+      <h3><span class="step-num">3</span>${isZh ? "启动代理并暴露工作目录" : "Start Agent &amp; Expose Workspaces"}</h3>
       ${renderCopyBox({
-        label: isZh ? "前台启动（推荐首次测试）" : "Foreground Run (Recommended First Try)",
+        label: isZh ? "前台启动 — 单目录（推荐首次测试）" : "Foreground Run — Single Directory (Recommended First Try)",
         value: upCmd,
         locale: options.locale,
         hint: isZh
@@ -2390,12 +2439,30 @@ function renderDashboardGuideSection(options: {
           : "All file operations and shell commands are strictly confined to --dir over an outbound WSS tunnel—no inbound ports required.",
         testId: "guide-tether-up",
       })}
+      ${renderCopyBox({
+        label: isZh ? "前台启动 — 多工作目录（重复传入 --dir）" : "Foreground Run — Multiple Workspaces (Repeat --dir)",
+        value: upMultiCmd,
+        locale: options.locale,
+        hint: isZh
+          ? "支持重复传入多个 --dir（可选使用 name=/path 命名别名，不写名称则自动取目录基名并在重名时追加后缀）；每个目录均独立校验沙箱边界。"
+          : "Repeat --dir to expose multiple folders (optionally with name=/path aliases; unnamed folders use their basename with automatic deduplication). Every directory is independently sandboxed.",
+        testId: "guide-tether-up-multi",
+      })}
       <div class="divider" style="margin: 8px 0;"></div>
       ${renderCopyBox({
-        label: isZh ? "可选：安装为后台常驻服务（launchd / systemd）" : "Optional: Install Background Service (launchd / systemd)",
+        label: isZh ? "可选：安装为后台常驻服务 — 单目录（launchd / systemd）" : "Optional: Install Background Service — Single Directory (launchd / systemd)",
         value: serviceCmd,
         locale: options.locale,
         testId: "guide-tether-service",
+      })}
+      ${renderCopyBox({
+        label: isZh ? "可选：后台常驻服务 — 多工作目录" : "Optional: Background Service — Multiple Workspaces",
+        value: serviceMultiCmd,
+        locale: options.locale,
+        hint: isZh
+          ? "同样支持重复传入多个 --dir；服务启动后，Gemini 可通过 list_machines 查看全部 workspaces，并用 workspace 参数或绝对路径切换目录。"
+          : "Supports repeating --dir as well. Once running, Gemini inspects all workspaces via list_machines and targets them via the workspace parameter or absolute paths.",
+        testId: "guide-tether-service-multi",
       })}
     </div>
 

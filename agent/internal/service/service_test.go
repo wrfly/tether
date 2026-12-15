@@ -87,6 +87,58 @@ func TestRenderLaunchdPlistAndXMLEscaping(t *testing.T) {
 	}
 }
 
+func TestRenderMultiDirSystemdAndLaunchd(t *testing.T) {
+	spec := Spec{
+		BinaryPath: "/usr/local/bin/tether",
+		Dirs: []string{
+			"api=/home/alice/repos/api",
+			"web=/home/alice/repos/web & ui",
+			"/home/alice/docs",
+		},
+		Name:       "dev-box",
+		GatewayURL: "https://tether.example.com",
+		LogDir:     "/Users/alice/Library/Logs/tether",
+	}
+
+	unit, err := RenderSystemdUnit(spec)
+	if err != nil {
+		t.Fatalf("RenderSystemdUnit multi-dir: %v", err)
+	}
+	wantUnit := []string{
+		`ExecStart="/usr/local/bin/tether" "up" "--dir" "api=/home/alice/repos/api" "--dir" "web=/home/alice/repos/web & ui" "--dir" "/home/alice/docs" "--name" "dev-box" "--gateway" "https://tether.example.com"`,
+		`WorkingDirectory=/home/alice/repos/api`,
+	}
+	for _, want := range wantUnit {
+		if !strings.Contains(unit, want) {
+			t.Fatalf("systemd multi-dir unit missing %q:\n%s", want, unit)
+		}
+	}
+
+	plist, err := RenderLaunchdPlist(spec)
+	if err != nil {
+		t.Fatalf("RenderLaunchdPlist multi-dir: %v", err)
+	}
+	wantPlist := []string{
+		`<string>--dir</string>`,
+		`<string>api=/home/alice/repos/api</string>`,
+		`<string>web=/home/alice/repos/web &amp; ui</string>`,
+		`<string>/home/alice/docs</string>`,
+		"<key>WorkingDirectory</key>\n  <string>/home/alice/repos/api</string>",
+	}
+	for _, want := range wantPlist {
+		if !strings.Contains(plist, want) {
+			t.Fatalf("launchd multi-dir plist missing %q:\n%s", want, plist)
+		}
+	}
+
+	// Control character injection in Dirs must be rejected.
+	bad := spec
+	bad.Dirs = []string{"/tmp/ok", "/tmp/evil\nExecStart=/bin/sh"}
+	if _, err := RenderSystemdUnit(bad); err == nil {
+		t.Fatalf("expected error on newline injection in Dirs")
+	}
+}
+
 func TestManagerInstallStatusUninstallTempDirLinuxAndDarwin(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin"} {
 		t.Run(goos, func(t *testing.T) {

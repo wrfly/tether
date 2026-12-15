@@ -9,6 +9,7 @@ import {
   type DeviceTokenResponse,
   type HelloAckFrame,
   type HelloFrame,
+  type WorkspaceInfo,
 } from "../src/protocol";
 
 export const TEST_ORIGIN = "https://tether.example";
@@ -342,6 +343,7 @@ export async function connectMockAgent(
     os?: string;
     arch?: string;
     root_dir?: string;
+    workspaces?: WorkspaceInfo[];
     agent_version?: string;
   },
 ): Promise<ConnectedAgent> {
@@ -428,7 +430,8 @@ export async function connectMockAgent(
     name: helloOpts.name,
     os: helloOpts.os ?? "darwin",
     arch: helloOpts.arch ?? "arm64",
-    root_dir: helloOpts.root_dir ?? "/Users/alice/workspace",
+    root_dir: helloOpts.root_dir ?? helloOpts.workspaces?.[0]?.path ?? "/Users/alice/workspace",
+    ...(helloOpts.workspaces ? { workspaces: helloOpts.workspaces } : {}),
     agent_version: helloOpts.agent_version ?? "0.1.0",
     capabilities: [
       "read",

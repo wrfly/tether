@@ -63,7 +63,7 @@ func (e *LocalExecutor) execRead(ctx context.Context, raw map[string]any) (toolO
 		limit = args.Limit
 	}
 
-	resolved, err := e.guard.ResolveExisting(args.Path)
+	resolved, ws, err := e.guard.ResolveExisting(args.Workspace, args.Path)
 	if err != nil {
 		return toolOutput{}, err
 	}
@@ -117,7 +117,7 @@ func (e *LocalExecutor) execRead(ctx context.Context, raw map[string]any) (toolO
 		}
 	}
 
-	relPath := e.guard.RelPath(resolved)
+	relPath := e.guard.FormatPath(ws, resolved)
 	if len(sniff) == 0 {
 		header := fmt.Sprintf("# %s (lines 0-0 of 0)", relPath)
 		return toolOutput{
