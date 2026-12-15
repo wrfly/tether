@@ -255,32 +255,35 @@ export class UserHubDO extends DurableObject<TetherEnv> {
       )
       .toArray()[0];
     if (auditTableMeta?.sql && !auditTableMeta.sql.includes("review_denied")) {
-      this.ctx.storage.sql.exec(`
-        CREATE TABLE audit_logs_v2 (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          call_id TEXT NOT NULL,
-          device_id TEXT,
-          machine_name TEXT,
-          tool_name TEXT NOT NULL,
-          status TEXT NOT NULL CHECK (status IN ('ok', 'error', 'timeout', 'cancelled', 'review_denied', 'review_error')),
-          error_code TEXT,
-          duration_ms INTEGER NOT NULL DEFAULT 0,
-          truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
-          created_at TEXT NOT NULL
-        );
-        INSERT INTO audit_logs_v2 (
-          id, call_id, device_id, machine_name, tool_name, status,
-          error_code, duration_ms, truncated, created_at
-        )
-        SELECT
-          id, call_id, device_id, machine_name, tool_name, status,
-          error_code, duration_ms, truncated, created_at
-        FROM audit_logs;
-        DROP TABLE audit_logs;
-        ALTER TABLE audit_logs_v2 RENAME TO audit_logs;
-        CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at
-          ON audit_logs(created_at DESC);
-      `);
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(`
+          DROP TABLE IF EXISTS audit_logs_v2;
+          CREATE TABLE audit_logs_v2 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            call_id TEXT NOT NULL,
+            device_id TEXT,
+            machine_name TEXT,
+            tool_name TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('ok', 'error', 'timeout', 'cancelled', 'review_denied', 'review_error')),
+            error_code TEXT,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
+            created_at TEXT NOT NULL
+          );
+          INSERT INTO audit_logs_v2 (
+            id, call_id, device_id, machine_name, tool_name, status,
+            error_code, duration_ms, truncated, created_at
+          )
+          SELECT
+            id, call_id, device_id, machine_name, tool_name, status,
+            error_code, duration_ms, truncated, created_at
+          FROM audit_logs;
+          DROP TABLE audit_logs;
+          ALTER TABLE audit_logs_v2 RENAME TO audit_logs;
+          CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at
+            ON audit_logs(created_at DESC);
+        `);
+      });
     }
 
     this.pruneAuditLogs();

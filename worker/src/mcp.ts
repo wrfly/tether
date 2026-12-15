@@ -4,6 +4,7 @@ import {
   ERROR_CODES,
   getMcpToolsForApprovalMode,
   isReviewedToolName,
+  MAX_BASH_COMMAND_CHARS,
   MAX_BASH_MAX_RUNTIME_SEC,
   MAX_BASH_WAIT_SEC,
   MAX_TOOL_OUTPUT_BYTES,
@@ -90,7 +91,7 @@ const TOOL_ARG_SCHEMAS: Record<ToolName, z.ZodType<ToolArgs>> = {
     .strict(),
   bash: z
     .object({
-      command: z.string().min(1),
+      command: z.string().min(1).max(MAX_BASH_COMMAND_CHARS),
       cwd: z.string().optional(),
       wait_sec: z.number().int().min(1).max(MAX_BASH_WAIT_SEC).optional(),
       max_runtime_sec: z.number().int().min(1).max(MAX_BASH_MAX_RUNTIME_SEC).optional(),

@@ -9,6 +9,7 @@ export const PROTOCOL_VERSION = 1 as const;
 
 export const MAX_TOOL_OUTPUT_BYTES = 65_536; // 64 KiB
 export const MAX_WRITE_CONTENT_BYTES = 1_048_576; // 1 MiB
+export const MAX_BASH_COMMAND_CHARS = 65_536; // 64 KiB
 export const DEFAULT_BASH_WAIT_SEC = 15;
 export const MAX_BASH_WAIT_SEC = 20;
 export const DEFAULT_BASH_MAX_RUNTIME_SEC = 300;

@@ -6,10 +6,10 @@ import {
 } from "./protocol";
 
 export const DEFAULT_REVIEWER_TIMEOUT_MS = 8_000;
+export const REVIEWER_MAX_OUTPUT_TOKENS = 2048;
+export const MAX_REVIEWABLE_BASH_COMMAND_CHARS = 32_768; // 32 KiB hard cap — never truncate bash commands
+export const MAX_REVIEWABLE_MUTATION_PAYLOAD_CHARS = 65_536; // 64 KiB full-inspection cap — never blind-allow truncated payloads
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
-const MAX_ARG_FIELD_PREVIEW_CHARS = 16_384;
-const ARG_HEAD_CHARS = 12_288;
-const ARG_TAIL_CHARS = 4_096;
 const MAX_REASON_LENGTH = 300;
 
 export type ReviewRiskLevel = "low" | "medium" | "high";
@@ -73,14 +73,6 @@ export function buildGeminiReviewerUrl(model: string): string {
   return `${GEMINI_API_BASE}/${model}:generateContent`;
 }
 
-function previewStringField(value: string): string {
-  if (value.length <= MAX_ARG_FIELD_PREVIEW_CHARS) {
-    return value;
-  }
-  const omitted = value.length - ARG_HEAD_CHARS - ARG_TAIL_CHARS;
-  return `${value.slice(0, ARG_HEAD_CHARS)}\n... [TRUNCATED ${omitted} chars of ${value.length} total] ...\n${value.slice(-ARG_TAIL_CHARS)}`;
-}
-
 function buildUntrustedArgsPayload(
   tool: ReviewedToolName,
   args: Record<string, unknown>,
@@ -90,18 +82,26 @@ function buildUntrustedArgsPayload(
     if (key === "machine") {
       continue;
     }
-    if (typeof val === "string") {
-      safeArgs[key] = previewStringField(val);
-    } else if (typeof val === "number" || typeof val === "boolean" || val === null) {
+    if (typeof val === "string" || typeof val === "number" || typeof val === "boolean" || val === null) {
       safeArgs[key] = val;
     }
   }
   return { tool, arguments: safeArgs };
 }
 
+/**
+ * Escapes `<` and `>` as Unicode escapes inside valid JSON so untrusted tool
+ * arguments containing literal `</untrusted_tool_call>` cannot break out of
+ * the XML delimiter boundary in the reviewer prompt.
+ */
+function serializeUntrustedJson(payload: Record<string, unknown>): string {
+  return JSON.stringify(payload, null, 2)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e");
+}
+
 function buildReviewerUserMessage(
-  tool: ReviewedToolName,
-  args: Record<string, unknown>,
+  serializedUntrustedJson: string,
   customRules?: string,
 ): string {
   const sections: string[] = [];
@@ -109,9 +109,7 @@ function buildReviewerUserMessage(
   if (trimmedRules) {
     sections.push(`<user_custom_rules>\n${trimmedRules}\n</user_custom_rules>`);
   }
-  sections.push(
-    `<untrusted_tool_call>\n${JSON.stringify(buildUntrustedArgsPayload(tool, args), null, 2)}\n</untrusted_tool_call>`,
-  );
+  sections.push(`<untrusted_tool_call>\n${serializedUntrustedJson}\n</untrusted_tool_call>`);
   sections.push("Evaluate the untrusted tool call above and return the strict JSON verdict.");
   return sections.join("\n\n");
 }
@@ -133,22 +131,47 @@ interface ParsedVerdict {
   reason: string;
 }
 
-function parseGeminiVerdict(rawBody: unknown, apiKey: string): ParsedVerdict | null {
+type ParseVerdictResult =
+  | { ok: true; verdict: ParsedVerdict }
+  | { ok: false; reason: string };
+
+function parseGeminiVerdict(rawBody: unknown, apiKey: string): ParseVerdictResult {
   if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
-    return null;
+    return { ok: false, reason: "Gemini API returned an invalid review verdict payload" };
   }
 
   const candidates = (rawBody as { candidates?: unknown }).candidates;
   if (!Array.isArray(candidates) || candidates.length === 0) {
-    return null;
+    return { ok: false, reason: "Gemini API returned no review candidates" };
   }
 
   const first = candidates[0] as {
+    finishReason?: unknown;
     content?: { parts?: unknown };
   };
+
+  const finishReason =
+    typeof first?.finishReason === "string" ? first.finishReason.trim().toUpperCase() : "";
+  if (finishReason === "MAX_TOKENS") {
+    return {
+      ok: false,
+      reason: "Gemini reviewer hit MAX_TOKENS before completing the JSON verdict",
+    };
+  }
+  if (
+    finishReason &&
+    finishReason !== "STOP" &&
+    finishReason !== "FINISH_REASON_UNSPECIFIED"
+  ) {
+    return {
+      ok: false,
+      reason: `Gemini reviewer did not complete normally (finishReason: ${finishReason})`,
+    };
+  }
+
   const parts = first?.content?.parts;
   if (!Array.isArray(parts) || parts.length === 0) {
-    return null;
+    return { ok: false, reason: "Gemini API returned an empty review candidate" };
   }
 
   // Skip thinking parts (Gemini 2.5+ models may emit `{ thought: true, text: "..." }` before JSON).
@@ -162,35 +185,38 @@ function parseGeminiVerdict(rawBody: unknown, apiKey: string): ParsedVerdict | n
 
   const combinedText = textParts.join("").trim();
   if (!combinedText) {
-    return null;
+    return { ok: false, reason: "Gemini API returned no non-thought verdict text" };
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(combinedText);
   } catch {
-    return null;
+    return { ok: false, reason: "Gemini API returned malformed JSON verdict text" };
   }
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return null;
+    return { ok: false, reason: "Gemini API returned a non-object review verdict" };
   }
 
   const obj = parsed as { decision?: unknown; risk?: unknown; reason?: unknown };
   if (obj.decision !== "allow" && obj.decision !== "deny") {
-    return null;
+    return { ok: false, reason: "Gemini API returned an invalid review decision" };
   }
   if (obj.risk !== "low" && obj.risk !== "medium" && obj.risk !== "high") {
-    return null;
+    return { ok: false, reason: "Gemini API returned an invalid review risk level" };
   }
   if (typeof obj.reason !== "string" || !obj.reason.trim()) {
-    return null;
+    return { ok: false, reason: "Gemini API returned an empty review reason" };
   }
 
   return {
-    decision: obj.decision,
-    risk: obj.risk,
-    reason: sanitizeReason(obj.reason, apiKey),
+    ok: true,
+    verdict: {
+      decision: obj.decision,
+      risk: obj.risk,
+      reason: sanitizeReason(obj.reason, apiKey),
+    },
   };
 }
 
@@ -236,6 +262,43 @@ export async function reviewToolCall(
     };
   }
 
+  // Never truncate and blind-approve oversized mutating/shell payloads.
+  // Fail-Closed immediately when any argument exceeds the reviewer's full-inspection cap.
+  if (
+    params.tool === "bash" &&
+    typeof params.args.command === "string" &&
+    params.args.command.length > MAX_REVIEWABLE_BASH_COMMAND_CHARS
+  ) {
+    const reason = `Command exceeds AI reviewer maximum inspectable length (${MAX_REVIEWABLE_BASH_COMMAND_CHARS} chars)`;
+    return {
+      allowed: false,
+      status: "review_denied",
+      errorCode: ERROR_CODES.REVIEW_DENIED,
+      decision: "deny",
+      risk: "high",
+      reason,
+      message: `AI auto-reviewer denied 'bash' (risk: high): ${reason}`,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const serializedUntrustedJson = serializeUntrustedJson(
+    buildUntrustedArgsPayload(params.tool, params.args),
+  );
+  if (serializedUntrustedJson.length > MAX_REVIEWABLE_MUTATION_PAYLOAD_CHARS) {
+    const reason = `Tool payload exceeds AI reviewer maximum inspectable size (${MAX_REVIEWABLE_MUTATION_PAYLOAD_CHARS} chars); refusing blind approval`;
+    return {
+      allowed: false,
+      status: "review_denied",
+      errorCode: ERROR_CODES.REVIEW_DENIED,
+      decision: "deny",
+      risk: "high",
+      reason,
+      message: `AI auto-reviewer denied '${params.tool}' (risk: high): ${reason}`,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
   const timeoutMs =
     typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
       ? Math.min(params.timeoutMs, DEFAULT_REVIEWER_TIMEOUT_MS)
@@ -250,14 +313,14 @@ export async function reviewToolCall(
         role: "user",
         parts: [
           {
-            text: buildReviewerUserMessage(params.tool, params.args, params.customRules),
+            text: buildReviewerUserMessage(serializedUntrustedJson, params.customRules),
           },
         ],
       },
     ],
     generationConfig: {
       temperature: 0,
-      maxOutputTokens: 256,
+      maxOutputTokens: REVIEWER_MAX_OUTPUT_TOKENS,
       responseMimeType: "application/json",
       responseSchema: {
         type: "OBJECT",
@@ -280,6 +343,7 @@ export async function reviewToolCall(
         "x-goog-api-key": apiKey,
       },
       body: JSON.stringify(requestBody),
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
@@ -341,20 +405,20 @@ export async function reviewToolCall(
     };
   }
 
-  const verdict = parseGeminiVerdict(parsedBody, apiKey);
-  if (!verdict) {
+  const parsedVerdict = parseGeminiVerdict(parsedBody, apiKey);
+  if (!parsedVerdict.ok) {
     return {
       allowed: false,
       status: "review_error",
       errorCode: ERROR_CODES.REVIEW_ERROR,
-      reason: "Gemini API returned an invalid review verdict payload",
-      message:
-        "AI auto-reviewer failed closed: Gemini API returned an invalid review verdict payload.",
+      reason: parsedVerdict.reason,
+      message: `AI auto-reviewer failed closed: ${parsedVerdict.reason}.`,
       durationMs,
       httpStatus: response.status,
     };
   }
 
+  const verdict = parsedVerdict.verdict;
   if (verdict.decision === "allow") {
     return {
       allowed: true,

@@ -705,10 +705,10 @@ function validateApiKeyInput(raw: string): { ok: true; key: string } | { ok: fal
       message: `reviewer_api_key must be 1..${MAX_REVIEWER_API_KEY_LENGTH} characters`,
     };
   }
-  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) {
+  if (!/^[\x21-\x7e]+$/.test(trimmed)) {
     return {
       ok: false,
-      message: "reviewer_api_key must not contain whitespace or control characters",
+      message: "reviewer_api_key must contain only printable ASCII characters without spaces",
     };
   }
   return { ok: true, key: trimmed };
