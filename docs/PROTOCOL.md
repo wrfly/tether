@@ -627,7 +627,7 @@ CREATE TABLE IF NOT EXISTS user_settings (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   approval_mode TEXT NOT NULL DEFAULT 'strict' CHECK (approval_mode IN ('strict', 'balanced', 'auto')),
   reviewer_enabled INTEGER NOT NULL DEFAULT 0 CHECK (reviewer_enabled IN (0, 1)),
-  reviewer_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash-lite',
+  reviewer_model TEXT NOT NULL DEFAULT 'gemini-3.5-flash-lite',
   reviewer_api_key_enc TEXT,
   reviewer_api_key_hint TEXT,
   reviewer_custom_rules TEXT NOT NULL DEFAULT '',

@@ -206,6 +206,8 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
   });
 
   it("enforces strict reviewer_model regex validation to block URL path/query injection", async () => {
+    expect(DEFAULT_REVIEWER_MODEL).toBe("gemini-3.5-flash-lite");
+    expect(isValidReviewerModel(DEFAULT_REVIEWER_MODEL)).toBe(true);
     expect(isValidReviewerModel("gemini-2.5-flash-lite")).toBe(true);
     expect(isValidReviewerModel("gemini-2.5-pro_exp.01")).toBe(true);
 
@@ -797,7 +799,7 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
           },
           body: JSON.stringify({
             reviewer_api_key: ephemeralKey,
-            reviewer_model: "gemini-2.5-flash-lite",
+            reviewer_model: DEFAULT_REVIEWER_MODEL,
           }),
         }),
     );
@@ -807,7 +809,7 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     expect(formTestText).not.toContain(ephemeralKey);
     expect(JSON.parse(formTestText)).toMatchObject({
       ok: true,
-      model: "gemini-2.5-flash-lite",
+      model: DEFAULT_REVIEWER_MODEL,
       decision: "allow",
       risk: "low",
     });
@@ -860,21 +862,27 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
       error: ERROR_CODES.REVIEW_ERROR,
     });
 
-    // 7. User B is completely isolated from User A's settings
+    // 7. User B is completely isolated from User A's settings and defaults to gemini-3.5-flash-lite
     const getB = await jarB.fetch("/api/settings");
     expect(getB.status).toBe(200);
     const bodyB = await getB.json<{ settings: UserSettingsPublic }>();
     expect(bodyB.settings).toMatchObject({
       approval_mode: "strict",
       reviewer_enabled: false,
-      reviewer_model: DEFAULT_REVIEWER_MODEL,
+      reviewer_model: "gemini-3.5-flash-lite",
       has_api_key: false,
       api_key_hint: null,
       reviewer_custom_rules: "",
     });
     expect(csrfB).not.toBe(csrfA);
 
-    // 8. Verify /assets/dashboard.js delegates settings actions cleanly
+    const dashB = await jarB.fetch("/dashboard");
+    expect(dashB.status).toBe(200);
+    const dashBHtml = await dashB.text();
+    expect(dashBHtml).toContain('value="gemini-3.5-flash-lite"');
+    expect(dashBHtml).toContain('placeholder="gemini-3.5-flash-lite"');
+
+    // 8. Verify /assets/dashboard.js delegates settings actions cleanly and uses updated default fallback
     const jsRes = await exports.default.fetch(`${TEST_ORIGIN}/assets/dashboard.js`);
     expect(jsRes.status).toBe(200);
     const jsText = await jsRes.text();
@@ -882,6 +890,8 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
     expect(jsText).toContain("test-reviewer");
     expect(jsText).toContain("clear-api-key");
     expect(jsText).toContain("/api/settings/test-reviewer");
+    expect(jsText).toContain("gemini-3.5-flash-lite");
+    expect(jsText).not.toContain("gemini-2.5-flash-lite");
   });
 
   it("serves public unauthenticated Landing Page (/), Privacy Policy (/privacy), Terms (/terms), and brand icon assets with strict CSP and google-site-verification", async () => {
@@ -1258,7 +1268,7 @@ describe("Approval Modes, BYOK AES-256-GCM Storage, AI Auto-Reviewer & Public Co
       body: JSON.stringify({
         approval_mode: "auto",
         reviewer_enabled: true,
-        reviewer_model: "gemini-2.5-flash-lite",
+        reviewer_model: DEFAULT_REVIEWER_MODEL,
         reviewer_api_key: secretKey,
       }),
     });

@@ -1,5 +1,10 @@
 import type { Locale } from "./i18n";
-import type { AuditLogEntry, MachineInfo, UserSettingsPublic } from "./protocol";
+import {
+  DEFAULT_REVIEWER_MODEL,
+  type AuditLogEntry,
+  type MachineInfo,
+  type UserSettingsPublic,
+} from "./protocol";
 
 export const GOOGLE_SITE_VERIFICATION_TOKEN =
   "ZKQyHAkrF_0ZcPeu7XbfVpUAxxFo9QcTbVHdE-lSDxA";
@@ -179,7 +184,7 @@ export const DASHBOARD_SCRIPT = `(() => {
     const payload = {
       approval_mode: modeEl instanceof HTMLSelectElement ? modeEl.value : 'strict',
       reviewer_enabled: enabledEl instanceof HTMLInputElement ? enabledEl.checked : false,
-      reviewer_model: modelEl instanceof HTMLInputElement ? modelEl.value.trim() : 'gemini-2.5-flash-lite',
+      reviewer_model: modelEl instanceof HTMLInputElement ? (modelEl.value.trim() || '${DEFAULT_REVIEWER_MODEL}') : '${DEFAULT_REVIEWER_MODEL}',
       reviewer_custom_rules: rulesEl instanceof HTMLTextAreaElement ? rulesEl.value : ''
     };
     const rawKey = keyEl instanceof HTMLInputElement ? keyEl.value.trim() : '';
@@ -202,6 +207,9 @@ export const DASHBOARD_SCRIPT = `(() => {
       }
       if (keyEl instanceof HTMLInputElement) keyEl.value = '';
       if (data.settings) {
+        if (modelEl instanceof HTMLInputElement && data.settings.reviewer_model) {
+          modelEl.value = data.settings.reviewer_model;
+        }
         updateApiKeyUi(Boolean(data.settings.has_api_key), data.settings.api_key_hint);
       }
       showSettingsStatus(
@@ -257,7 +265,7 @@ export const DASHBOARD_SCRIPT = `(() => {
     const rulesEl = document.getElementById('setting-custom-rules');
 
     const payload = {
-      reviewer_model: modelEl instanceof HTMLInputElement ? modelEl.value.trim() : 'gemini-2.5-flash-lite',
+      reviewer_model: modelEl instanceof HTMLInputElement ? (modelEl.value.trim() || '${DEFAULT_REVIEWER_MODEL}') : '${DEFAULT_REVIEWER_MODEL}',
       reviewer_custom_rules: rulesEl instanceof HTMLTextAreaElement ? rulesEl.value : ''
     };
     const rawKey = keyEl instanceof HTMLInputElement ? keyEl.value.trim() : '';
@@ -1502,7 +1510,7 @@ export function renderDashboardPage(
         </div>
 
         <label for="setting-reviewer-model">${isZh ? "审查模型" : "Reviewer Model"}</label>
-        <input id="setting-reviewer-model" type="text" value="${escapeHtml(options.settings.reviewer_model)}" placeholder="gemini-2.5-flash-lite" maxlength="80" />
+        <input id="setting-reviewer-model" type="text" value="${escapeHtml(options.settings.reviewer_model)}" placeholder="${DEFAULT_REVIEWER_MODEL}" maxlength="80" />
 
         <label for="setting-custom-rules">${isZh ? "自定义审查规则（可选，最多 1000 字符）" : "Custom Review Rules (Optional, max 1000 characters)"}</label>
         <textarea id="setting-custom-rules" maxlength="1000" placeholder="${
