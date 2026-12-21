@@ -164,6 +164,7 @@ export function siteScriptResponse(method = "GET"): Response {
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "same-origin",
+      "Cross-Origin-Resource-Policy": "same-origin",
     },
   });
 }
@@ -588,6 +589,7 @@ export function dashboardScriptResponse(method = "GET"): Response {
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "same-origin",
+      "Cross-Origin-Resource-Policy": "same-origin",
     },
   });
 }

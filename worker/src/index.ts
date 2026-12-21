@@ -380,6 +380,26 @@ function createOAuthProvider(publicOrigin: string): OAuthProvider<TetherEnv> {
   });
 }
 
+function withMcpCorsHeaders(response: Response, request: Request): Response {
+  const origin = request.headers.get("Origin");
+  if (!origin) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", origin);
+  headers.set("Access-Control-Allow-Methods", "POST, DELETE, OPTIONS");
+  headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, *");
+  headers.set("Access-Control-Max-Age", "86400");
+  const existingVary = headers.get("Vary");
+  headers.set("Vary", existingVary ? `${existingVary}, Origin` : "Origin");
+  headers.set("Access-Control-Expose-Headers", "Allow, WWW-Authenticate, Retry-After");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export default {
   async fetch(request: Request, env: TetherEnv, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -426,13 +446,16 @@ export default {
     // GET /mcp -> 405 (stateless JSON responses over POST /mcp), DELETE /mcp -> 204.
     if (url.pathname === "/mcp") {
       if (request.method === "GET") {
-        return new Response("Method Not Allowed", {
-          status: 405,
-          headers: { Allow: "POST, DELETE" },
-        });
+        return withMcpCorsHeaders(
+          new Response("Method Not Allowed", {
+            status: 405,
+            headers: { Allow: "POST, DELETE" },
+          }),
+          request,
+        );
       }
       if (request.method === "DELETE") {
-        return new Response(null, { status: 204 });
+        return withMcpCorsHeaders(new Response(null, { status: 204 }), request);
       }
     }
 

@@ -56,14 +56,31 @@ describe("Security review regression tests (H1, H2, M1, M2, M3, M5)", () => {
     );
     expect(html).not.toContain("<img src=x>");
 
-    // External same-origin dashboard script is served cleanly with event delegation
+    // External same-origin dashboard script is served cleanly with event delegation, CORP, and HEAD support
     const jsRes = await exports.default.fetch(`${TEST_ORIGIN}/assets/dashboard.js`);
     expect(jsRes.status).toBe(200);
     expect(jsRes.headers.get("Content-Type")).toContain("application/javascript");
+    expect(jsRes.headers.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
     const jsBody = await jsRes.text();
     expect(jsBody).toContain("addEventListener('click'");
     expect(jsBody).toContain("button[data-action]");
     expect(jsBody).toContain('meta[name="csrf-token"]');
+
+    const headJsRes = await exports.default.fetch(`${TEST_ORIGIN}/assets/dashboard.js`, {
+      method: "HEAD",
+    });
+    expect(headJsRes.status).toBe(200);
+    expect(headJsRes.headers.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
+    expect(headJsRes.headers.get("Content-Length")).toBe(
+      String(new TextEncoder().encode(jsBody).byteLength),
+    );
+    expect(await headJsRes.text()).toBe("");
+
+    const postJsRes = await exports.default.fetch(`${TEST_ORIGIN}/assets/dashboard.js`, {
+      method: "POST",
+    });
+    expect(postJsRes.status).toBe(405);
+    expect(postJsRes.headers.get("Allow")).toBe("GET, HEAD");
   });
 
   it("[H2] rejects malformed tether_csrf cookies, re-issues 64-hex token, and never interpolates CSRF into <script>", async () => {
@@ -363,5 +380,32 @@ describe("Security review regression tests (H1, H2, M1, M2, M3, M5)", () => {
     const envWithLoopback = { GATEWAY_PUBLIC_URL: "http://127.0.0.1:8787" } as TetherEnv;
     expect(getPublicOrigin(req, envWithLoopback)).toBe("https://prod.example.com");
     expect(isSecureOrigin(req, envWithLoopback)).toBe(true);
+  });
+
+  it("[L4] attaches CORS headers to pre-intercepted GET /mcp (405) and DELETE /mcp (204) when Origin is present", async () => {
+    const origin = "https://gemini.google.com";
+
+    const getRes = await exports.default.fetch(`${TEST_ORIGIN}/mcp`, {
+      method: "GET",
+      headers: { Origin: origin },
+    });
+    expect(getRes.status).toBe(405);
+    expect(getRes.headers.get("Allow")).toBe("POST, DELETE");
+    expect(getRes.headers.get("Access-Control-Allow-Origin")).toBe(origin);
+    expect(getRes.headers.get("Access-Control-Allow-Methods")).toContain("POST");
+    expect(getRes.headers.get("Vary")).toContain("Origin");
+
+    const delRes = await exports.default.fetch(`${TEST_ORIGIN}/mcp`, {
+      method: "DELETE",
+      headers: { Origin: origin },
+    });
+    expect(delRes.status).toBe(204);
+    expect(delRes.headers.get("Access-Control-Allow-Origin")).toBe(origin);
+    expect(delRes.headers.get("Vary")).toContain("Origin");
+
+    // Without Origin header, Access-Control-Allow-Origin is omitted
+    const noOriginRes = await exports.default.fetch(`${TEST_ORIGIN}/mcp`, { method: "DELETE" });
+    expect(noOriginRes.status).toBe(204);
+    expect(noOriginRes.headers.get("Access-Control-Allow-Origin")).toBeNull();
   });
 });

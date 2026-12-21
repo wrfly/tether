@@ -73,8 +73,14 @@ func (e *LocalExecutor) execEdit(ctx context.Context, raw map[string]any) (toolO
 		}
 	}
 
-	f, err := os.Open(resolved)
+	f, err := openFileReadOnlyNoFollow(resolved)
 	if err != nil {
+		if isNoFollowError(err) {
+			return toolOutput{}, &protocol.ProtocolError{
+				Code:    protocol.ErrInvalidArgument,
+				Message: fmt.Sprintf("path %q is a symlink, not a regular file", args.Path),
+			}
+		}
 		return toolOutput{}, mapOSError(err, args.Path)
 	}
 	defer f.Close()

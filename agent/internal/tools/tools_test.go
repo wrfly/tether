@@ -157,6 +157,79 @@ func TestGlobTool(t *testing.T) {
 	}
 }
 
+func TestGlobSkipsDotGitAndEnforcesScanCaps(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".git", "objects"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".git", "config"), []byte("gitcfg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".git", "objects", "abc"), []byte("obj"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		name := filepath.Join(root, "file_"+string(rune('a'+i))+".txt")
+		if err := os.WriteFile(name, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	exec, err := NewLocalExecutor(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exec.Shutdown()
+
+	// Default glob skips .git directory.
+	res := mustExec(t, exec, protocol.ToolGlob, map[string]any{"pattern": "**/*"})
+	if !res.OK {
+		t.Fatalf("glob failed: %+v", res.Error)
+	}
+	if strings.Contains(res.Text, ".git/") {
+		t.Fatalf("expected .git to be skipped by default, got:\n%s", res.Text)
+	}
+	if res.Data["total_matches"] != 6 {
+		t.Fatalf("expected 6 non-.git matches, got %+v", res.Data)
+	}
+
+	// Explicit .git pattern still finds .git files.
+	res = mustExec(t, exec, protocol.ToolGlob, map[string]any{"pattern": ".git/**"})
+	if !res.OK || !strings.Contains(res.Text, ".git/config") {
+		t.Fatalf("expected explicit .git/** pattern to match .git/config, got %+v", res)
+	}
+
+	// Candidate cap stops walk early and sets scan_capped=true.
+	origCand := maxGlobCandidates
+	maxGlobCandidates = 3
+	t.Cleanup(func() { maxGlobCandidates = origCand })
+
+	res = mustExec(t, exec, protocol.ToolGlob, map[string]any{"pattern": "**/*.txt"})
+	if !res.OK {
+		t.Fatalf("glob with candidate cap failed: %+v", res.Error)
+	}
+	if res.Data["capped"] != true || res.Data["scan_capped"] != true || res.Data["total_matches"] != 3 {
+		t.Fatalf("expected scan_capped candidate limit=3, got %+v", res.Data)
+	}
+	if !strings.Contains(res.Text, "scan limit reached") {
+		t.Fatalf("expected scan limit note in text:\n%s", res.Text)
+	}
+
+	// Entry scan cap also stops walk early.
+	maxGlobCandidates = origCand
+	origEntries := maxGlobScannedEntries
+	maxGlobScannedEntries = 2
+	t.Cleanup(func() { maxGlobScannedEntries = origEntries })
+
+	res = mustExec(t, exec, protocol.ToolGlob, map[string]any{"pattern": "**/*.txt"})
+	if !res.OK {
+		t.Fatalf("glob with entry cap failed: %+v", res.Error)
+	}
+	if res.Data["capped"] != true || res.Data["scan_capped"] != true {
+		t.Fatalf("expected scan_capped entry limit, got %+v", res.Data)
+	}
+}
+
 func TestGrepTool(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {

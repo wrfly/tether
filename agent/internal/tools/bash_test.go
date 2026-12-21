@@ -235,3 +235,93 @@ func TestJobManagerRingBufferAndTTLCleanup(t *testing.T) {
 		t.Fatalf("expected 0 jobs after TTL expiry, got %d", exec.Jobs().Count())
 	}
 }
+
+func TestBashWaitDelayPreventsOrphanPipeHang(t *testing.T) {
+	root := t.TempDir()
+	exec, err := NewLocalExecutor(root, LocalExecutorOptions{
+		JobManagerOptions: JobManagerOptions{
+			DefaultWait:     2 * time.Second,
+			KillGracePeriod: 100 * time.Millisecond,
+			WaitDelay:       150 * time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exec.Shutdown()
+
+	// 1. Spawn a detached grandchild in a new session (setsid) that inherits stdout/stderr
+	// and stays alive after the shell exits. WaitDelay must unblock cmd.Wait() promptly!
+	pidFile1 := filepath.Join(root, "detached1.pid")
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(pidFile1); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+
+	start := time.Now()
+	res := mustExec(t, exec, protocol.ToolBash, map[string]any{
+		"command": "echo before_detach; setsid sleep 30 & echo $! > " + pidFile1 + "; exit 0",
+		"reason":  "test WaitDelay on detached grandchild",
+	})
+	elapsed := time.Since(start)
+	if !res.OK {
+		t.Fatalf("bash WaitDelay test failed: %+v", res.Error)
+	}
+	if res.Data["status"] != "completed" || res.Data["exit_code"] != 0 {
+		t.Fatalf("expected completed exit_code=0 after WaitDelay, got %+v", res.Data)
+	}
+	if !strings.Contains(res.Text, "before_detach") {
+		t.Fatalf("expected stdout before detach, got:\n%s", res.Text)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("WaitDelay took too long (%v); likely hung waiting on detached pipe", elapsed)
+	}
+
+	// 2. Cancelling a running job that spawned a setsid grandchild holding stdout/stderr
+	// must also unblock <-j.done promptly via WaitDelay.
+	pidFile2 := filepath.Join(root, "detached2.pid")
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(pidFile2); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+
+	execCancel, err := NewLocalExecutor(root, LocalExecutorOptions{
+		JobManagerOptions: JobManagerOptions{
+			DefaultWait:     120 * time.Millisecond,
+			KillGracePeriod: 100 * time.Millisecond,
+			WaitDelay:       150 * time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer execCancel.Shutdown()
+
+	promoted := mustExec(t, execCancel, protocol.ToolBash, map[string]any{
+		"command": "setsid sleep 30 & echo $! > " + pidFile2 + "; sleep 30",
+		"reason":  "test WaitDelay on cancel with detached grandchild",
+	})
+	if !promoted.OK || promoted.Data["status"] != "running" {
+		t.Fatalf("expected running promoted job, got %+v", promoted)
+	}
+	jobID, _ := promoted.Data["job_id"].(string)
+
+	cancelStart := time.Now()
+	cancelled := mustExec(t, execCancel, protocol.ToolBashStatus, map[string]any{
+		"job_id": jobID,
+		"cancel": true,
+	})
+	cancelElapsed := time.Since(cancelStart)
+	if !cancelled.OK || cancelled.Data["status"] != "cancelled" {
+		t.Fatalf("expected cancelled job, got %+v", cancelled)
+	}
+	if cancelElapsed > 1500*time.Millisecond {
+		t.Fatalf("cancel with detached grandchild took too long (%v)", cancelElapsed)
+	}
+}

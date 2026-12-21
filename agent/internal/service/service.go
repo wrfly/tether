@@ -426,9 +426,16 @@ func escapeSystemdArg(s string) string {
 	return b.String()
 }
 
-// escapeSystemdValue escapes systemd specifiers (%) in directive values like WorkingDirectory=.
+// escapeSystemdValue escapes systemd specifiers (%) in directive values like WorkingDirectory=
+// and appends a trailing '/' if the value would otherwise end in a backslash (ignoring trailing
+// whitespace), preventing systemd.syntax(7) from treating the line as a continuation into the
+// following unit directive.
 func escapeSystemdValue(s string) string {
-	return strings.ReplaceAll(s, "%", "%%")
+	escaped := strings.ReplaceAll(s, "%", "%%")
+	if strings.HasSuffix(strings.TrimRight(escaped, " \t"), `\`) {
+		escaped += "/"
+	}
+	return escaped
 }
 
 func escapeXML(s string) string {

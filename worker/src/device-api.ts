@@ -25,6 +25,7 @@ import {
   listActiveDevicesForUser,
   listAllDevicesForUser,
   pollOrRedeemDeviceCode,
+  pruneExpiredDeviceCodes,
   revokeDeviceForUser,
   updateDeviceForUser,
 } from "./db";
@@ -109,6 +110,9 @@ export async function handleDeviceCodePost(
       { status: 400 },
     );
   }
+
+  // Best-effort cleanup of expired device_codes rows before issuing a new code.
+  await pruneExpiredDeviceCodes(env.DB);
 
   const deviceCode = randomBase64Url(32);
   const deviceCodeHash = await sha256Hex(deviceCode);

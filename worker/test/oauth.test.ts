@@ -301,6 +301,11 @@ describe("OAuth 2.1 Discovery, DCR, PKCE, 8KB state, and upstream IdPs", () => {
             avatar_url: null,
           });
         }
+        if (url === "https://api.github.com/user/emails") {
+          return Response.json([
+            { email: "gemini-tester@example.com", primary: true, verified: true },
+          ]);
+        }
         return null;
       },
       () =>
@@ -386,5 +391,155 @@ describe("OAuth 2.1 Discovery, DCR, PKCE, 8KB state, and upstream IdPs", () => {
     expect(tokenRes.status).toBe(200);
     const tokens = (await tokenRes.json()) as { access_token?: string };
     expect(tokens.access_token).toBeTruthy();
+  });
+
+  it("[L1] only persists verified email from Google and GitHub while keeping (provider, provider_subject) isolation", async () => {
+    // 1. Google user with email_verified: false -> created by (provider, provider_subject) with email=null
+    const gJar = new CookieJar();
+    const gStart = await gJar.fetch("/auth/google?next=/dashboard");
+    const gState = new URL(gStart.headers.get("Location")!).searchParams.get("state")!;
+    const gCb = await withMockedFetch(
+      (url) => {
+        if (url === "https://oauth2.googleapis.com/token") {
+          return Response.json({ access_token: "g-unverified-tok" });
+        }
+        if (url === "https://openidconnect.googleapis.com/v1/userinfo") {
+          return Response.json({
+            sub: "google-unverified-sub-1",
+            email: "unverified@google.example",
+            email_verified: false,
+            name: "Unverified Google",
+          });
+        }
+        return null;
+      },
+      () =>
+        gJar.fetch(`/oauth/callback/google?code=g-code&state=${encodeURIComponent(gState)}`),
+    );
+    expect(gCb.status).toBe(302);
+    const gRow = await env.DB.prepare(
+      "SELECT email, name FROM users WHERE provider = 'google' AND provider_subject = ?",
+    )
+      .bind("google-unverified-sub-1")
+      .first<{ email: string | null; name: string | null }>();
+    expect(gRow).toEqual({ email: null, name: "Unverified Google" });
+
+    // 2. GitHub user with public /user email unverified -> email=null
+    const ghJar = new CookieJar();
+    const ghStart = await ghJar.fetch("/auth/github?next=/dashboard");
+    const ghState = new URL(ghStart.headers.get("Location")!).searchParams.get("state")!;
+    const ghCb = await withMockedFetch(
+      (url) => {
+        if (url === "https://github.com/login/oauth/access_token") {
+          return Response.json({ access_token: "gh-unverified-tok" });
+        }
+        if (url === "https://api.github.com/user") {
+          return Response.json({
+            id: 777001,
+            login: "unverified-octo",
+            email: "spoofed@evil.example",
+            name: "Unverified Octo",
+          });
+        }
+        if (url === "https://api.github.com/user/emails") {
+          return Response.json([
+            { email: "spoofed@evil.example", primary: true, verified: false },
+          ]);
+        }
+        return null;
+      },
+      () =>
+        ghJar.fetch(`/oauth/callback/github?code=gh-code&state=${encodeURIComponent(ghState)}`),
+    );
+    expect(ghCb.status).toBe(302);
+    const ghRow = await env.DB.prepare(
+      "SELECT email, name FROM users WHERE provider = 'github' AND provider_subject = ?",
+    )
+      .bind("777001")
+      .first<{ email: string | null; name: string | null }>();
+    expect(ghRow).toEqual({ email: null, name: "Unverified Octo" });
+
+    // 3. GitHub user with unverified public email + verified /user/emails -> stores only verified email
+    const ghJar2 = new CookieJar();
+    const ghStart2 = await ghJar2.fetch("/auth/github?next=/dashboard");
+    const ghState2 = new URL(ghStart2.headers.get("Location")!).searchParams.get("state")!;
+    const ghCb2 = await withMockedFetch(
+      (url) => {
+        if (url === "https://github.com/login/oauth/access_token") {
+          return Response.json({ access_token: "gh-mixed-tok" });
+        }
+        if (url === "https://api.github.com/user") {
+          return Response.json({
+            id: 777002,
+            login: "mixed-octo",
+            email: "unverified-public@example.com",
+            name: "Mixed Octo",
+          });
+        }
+        if (url === "https://api.github.com/user/emails") {
+          return Response.json([
+            { email: "unverified-public@example.com", primary: false, verified: false },
+            { email: "verified-primary@example.com", primary: true, verified: true },
+          ]);
+        }
+        return null;
+      },
+      () =>
+        ghJar2.fetch(`/oauth/callback/github?code=gh-code&state=${encodeURIComponent(ghState2)}`),
+    );
+    expect(ghCb2.status).toBe(302);
+    const ghRow2 = await env.DB.prepare(
+      "SELECT email FROM users WHERE provider = 'github' AND provider_subject = ?",
+    )
+      .bind("777002")
+      .first<{ email: string | null }>();
+    expect(ghRow2).toEqual({ email: "verified-primary@example.com" });
+  });
+
+  it("[L6] POST /auth/logout clears session, CSRF, tether_oauth_txn, and tether_upstream_state cookies", async () => {
+    const jar = new CookieJar();
+    // Sign in and also start an upstream flow so all four cookies are present.
+    const startRes = await jar.fetch("/auth/google?next=/dashboard");
+    const state = new URL(startRes.headers.get("Location")!).searchParams.get("state")!;
+    await withMockedFetch(
+      (url) => {
+        if (url === "https://oauth2.googleapis.com/token") {
+          return Response.json({ access_token: "logout-tok" });
+        }
+        if (url === "https://openidconnect.googleapis.com/v1/userinfo") {
+          return Response.json({
+            sub: "logout-user-l6",
+            email: "logout@example.com",
+            email_verified: true,
+            name: "Logout User",
+          });
+        }
+        return null;
+      },
+      () =>
+        jar.fetch(`/oauth/callback/google?code=c&state=${encodeURIComponent(state)}`),
+    );
+
+    const csrf = jar.get("tether_csrf")!;
+    const logoutRes = await jar.fetch("/auth/logout", {
+      method: "POST",
+      headers: {
+        Origin: TEST_ORIGIN,
+        "X-CSRF-Token": csrf,
+      },
+    });
+    expect(logoutRes.status).toBe(302);
+    const setCookies = logoutRes.headers.getSetCookie();
+    for (const cookieName of [
+      "tether_session",
+      "tether_csrf",
+      "tether_oauth_txn",
+      "tether_upstream_state",
+    ]) {
+      const clearing = setCookies.find(
+        (c) => c.startsWith(`${cookieName}=`) && c.includes("Max-Age=0"),
+      );
+      expect(clearing, `expected Set-Cookie clearing ${cookieName}`).toBeDefined();
+    }
   });
 });

@@ -153,7 +153,14 @@ func (g *PathGuard) resolveForWriteDepth(candidate, origTarget string, depth int
 				if filepath.IsAbs(linkTarget) {
 					next = filepath.Clean(linkTarget)
 				} else {
-					next = filepath.Clean(filepath.Join(filepath.Dir(cur), linkTarget))
+					resolvedParent, perr := filepath.EvalSymlinks(filepath.Dir(cur))
+					if perr != nil {
+						return "", &protocol.ProtocolError{
+							Code:    protocol.ErrPermissionDenied,
+							Message: fmt.Sprintf("cannot resolve parent directory of symlink %q: %v", origTarget, perr),
+						}
+					}
+					next = filepath.Clean(filepath.Join(resolvedParent, linkTarget))
 				}
 				for i := len(missing) - 1; i >= 0; i-- {
 					next = filepath.Join(next, missing[i])

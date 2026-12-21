@@ -184,3 +184,63 @@ func assertProtocolError(t *testing.T, err error, want protocol.ErrorCode) {
 		t.Fatalf("expected code %q, got %q (%s)", want, pe.Code, pe.Message)
 	}
 }
+
+func TestPathGuardResolveForWriteDanglingSymlinkThroughSymlinkedDir(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "workspace")
+	outside := filepath.Join(base, "secret")
+	if err := os.MkdirAll(filepath.Join(root, "a", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "deep", "x", "y"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink inside deep subdir pointing shallower to root, plus a dangling relative symlink at root
+	// pointing outside root (../secret/pwn.txt). Without EvalSymlinks(filepath.Dir(cur)),
+	// filepath.Join("root/a/b/up_link", "../secret/pwn.txt") textually collapses to
+	// "root/a/b/secret/pwn.txt" and falsely appears inside root!
+	if err := os.Symlink(root, filepath.Join(root, "a", "b", "up_link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "secret", "pwn.txt"), filepath.Join(root, "dangling_escape")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reverse valid case: symlink shortcut to deep/x/y containing a dangling relative symlink ../../ok.txt,
+	// whose true physical target is root/deep/ok.txt (inside root).
+	if err := os.Symlink(filepath.Join(root, "deep", "x", "y"), filepath.Join(root, "short")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "..", "ok.txt"), filepath.Join(root, "deep", "x", "y", "dangling_ok")); err != nil {
+		t.Fatal(err)
+	}
+
+	guard, err := NewPathGuard(root)
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+
+	_, err = guard.ResolveForWrite("a/b/up_link/dangling_escape")
+	assertProtocolError(t, err, protocol.ErrPathOutsideRoot)
+
+	// MultiPathGuard absolute path path-resolution uses resolveCanonicalForWrite and must also reject it.
+	multiGuard, err := NewMultiPathGuard(WorkspaceSpec{Path: root})
+	if err != nil {
+		t.Fatalf("NewMultiPathGuard: %v", err)
+	}
+	_, _, err = multiGuard.ResolveForWrite("", filepath.Join(root, "a", "b", "up_link", "dangling_escape"))
+	assertProtocolError(t, err, protocol.ErrPathOutsideRoot)
+
+	got, err := guard.ResolveForWrite("short/dangling_ok")
+	if err != nil {
+		t.Fatalf("ResolveForWrite short/dangling_ok: %v", err)
+	}
+	want := filepath.Join(guard.Root(), "deep", "ok.txt")
+	if got != want {
+		t.Fatalf("expected %q, got %q", want, got)
+	}
+}

@@ -127,6 +127,16 @@ export async function getUserById(
     .first<UserRecord>();
 }
 
+export async function pruneExpiredDeviceCodes(
+  db: D1Database,
+  nowIso = new Date().toISOString(),
+): Promise<void> {
+  await db
+    .prepare("DELETE FROM device_codes WHERE expires_at <= ?")
+    .bind(nowIso)
+    .run();
+}
+
 export async function createDeviceCode(
   db: D1Database,
   input: {
@@ -325,6 +335,12 @@ export async function pollOrRedeemDeviceCode(
   }
 
   if (current.status === "consumed" || current.expires_at <= now) {
+    if (current.expires_at <= now) {
+      await db
+        .prepare("DELETE FROM device_codes WHERE device_code_hash = ? AND expires_at <= ?")
+        .bind(deviceCodeHash, now)
+        .run();
+    }
     return { ok: false, error: "expired_token" };
   }
 
