@@ -602,6 +602,7 @@ async function exchangeGoogleCode(
   const profile = (await userRes.json()) as {
     sub?: string;
     email?: string;
+    email_verified?: boolean;
     name?: string;
     picture?: string;
   };
@@ -609,9 +610,16 @@ async function exchangeGoogleCode(
     throw new Error("Google userinfo missing sub");
   }
 
+  const verifiedEmail =
+    profile.email_verified === true &&
+    typeof profile.email === "string" &&
+    profile.email.trim().length > 0
+      ? profile.email.trim()
+      : null;
+
   return {
     subject: profile.sub,
-    email: profile.email ?? null,
+    email: verifiedEmail,
     name: profile.name ?? null,
     avatarUrl: profile.picture ?? null,
   };
@@ -665,23 +673,38 @@ async function exchangeGitHubCode(
     throw new Error("GitHub user response missing id");
   }
 
-  let email = profile.email ?? null;
-  if (!email) {
-    const emailRes = await fetch("https://api.github.com/user/emails", {
-      headers: {
-        Authorization: `Bearer ${tokenData.access_token}`,
-        Accept: "application/vnd.github+json",
-        "User-Agent": "tether-gateway/0.1.0",
-      },
-    });
-    if (emailRes.ok) {
-      const emails = (await emailRes.json()) as Array<{
-        email: string;
-        primary: boolean;
-        verified: boolean;
-      }>;
-      const primary = emails.find((e) => e.primary && e.verified) ?? emails.find((e) => e.verified);
-      email = primary?.email ?? null;
+  // Only persist an email address explicitly marked verified by GitHub (/user/emails).
+  // Account identity remains strictly isolated by (provider, provider_subject).
+  let email: string | null = null;
+  const emailRes = await fetch("https://api.github.com/user/emails", {
+    headers: {
+      Authorization: `Bearer ${tokenData.access_token}`,
+      Accept: "application/vnd.github+json",
+      "User-Agent": "tether-gateway/0.1.0",
+    },
+  });
+  if (emailRes.ok) {
+    const emails = (await emailRes.json()) as Array<{
+      email?: string;
+      primary?: boolean;
+      verified?: boolean;
+    }>;
+    if (Array.isArray(emails)) {
+      const verifiedEmails = emails.filter(
+        (e) =>
+          Boolean(e) &&
+          e.verified === true &&
+          typeof e.email === "string" &&
+          e.email.trim().length > 0,
+      );
+      const profileEmailLower =
+        typeof profile.email === "string" ? profile.email.trim().toLowerCase() : "";
+      const matchingProfile = profileEmailLower
+        ? verifiedEmails.find((e) => e.email!.trim().toLowerCase() === profileEmailLower)
+        : undefined;
+      const chosen =
+        verifiedEmails.find((e) => e.primary) ?? matchingProfile ?? verifiedEmails[0];
+      email = chosen?.email?.trim() ?? null;
     }
   }
 
@@ -931,5 +954,7 @@ export async function handleLogout(
   const headers = new Headers({ Location: `${publicOrigin}/` });
   headers.append("Set-Cookie", buildClearCookie(SESSION_COOKIE_NAME, request, env, true));
   headers.append("Set-Cookie", buildClearCookie(CSRF_COOKIE_NAME, request, env, false));
+  headers.append("Set-Cookie", buildClearCookie(OAUTH_TXN_COOKIE_NAME, request, env, true));
+  headers.append("Set-Cookie", buildClearCookie(UPSTREAM_STATE_COOKIE_NAME, request, env, true));
   return new Response(null, { status: 302, headers });
 }

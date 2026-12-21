@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { env, exports } from "cloudflare:workers";
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import {
@@ -678,6 +678,10 @@ describe("/agent/connect, UserHubDO Hibernation, timeout tool_cancel, and /mcp g
         const machines = await instance.listMachines();
         expect(machines).toHaveLength(1);
         expect(machines[0].online).toBe(false);
+        const row = state.storage.sql
+          .exec<{ online: number }>("SELECT online FROM machines WHERE device_id = ?", dev.device_id)
+          .one();
+        expect(row.online).toBe(0);
       } finally {
         (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets =
           origGetWebSockets;
@@ -687,7 +691,7 @@ describe("/agent/connect, UserHubDO Hibernation, timeout tool_cancel, and /mcp g
     second.ws.close(1000, "done");
   });
 
-  it("quarantines a socket whose ws.send() throws so subsequent list_machines reflects offline", async () => {
+  it("quarantines a socket whose ws.send() throws, captures readyState before close, and marks SQLite online=0", async () => {
     const oauth = await completeOAuthFlow({
       user: { sub: "send-fail-u1", email: "sendfail@example.com", name: "SendFail User" },
       state: "state-sendfail",
@@ -731,6 +735,7 @@ describe("/agent/connect, UserHubDO Hibernation, timeout tool_cancel, and /mcp g
         return origGetWebSockets(tag);
       };
 
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
       try {
         const res = await instance.invokeTool({
           callId: "call-send-throws",
@@ -744,9 +749,442 @@ describe("/agent/connect, UserHubDO Hibernation, timeout tool_cancel, and /mcp g
         expect(storedAtt.superseded).toBe(true);
         expect(closed).toBe(true);
 
+        // ready_state MUST be captured as OPEN before ws.close() transitions it to CLOSED.
+        const sendFailLog = warnSpy.mock.calls
+          .map((c) => String(c[0]))
+          .find((line) => line.includes("mcp_tool_send_failed"));
+        expect(sendFailLog).toBeDefined();
+        expect(JSON.parse(sendFailLog!)).toMatchObject({
+          event: "mcp_tool_send_failed",
+          ready_state: WebSocket.OPEN,
+        });
+
         const machines = await instance.listMachines();
         expect(machines).toHaveLength(1);
         expect(machines[0].online).toBe(false);
+
+        const row = state.storage.sql
+          .exec<{ online: number }>("SELECT online FROM machines WHERE device_id = ?", dev.device_id)
+          .one();
+        expect(row.online).toBe(0);
+      } finally {
+        warnSpy.mockRestore();
+        (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets =
+          origGetWebSockets;
+      }
+    });
+
+    agent.ws.close(1000, "done");
+  });
+
+  it("handles same-ms seq tie-break, post-hibernation maxExistingSeq, safeDeserializeAttachment, wasLive dedup, tag fallback, and L3 revocation window", async () => {
+    const oauth = await completeOAuthFlow({
+      user: { sub: "batch-d-do-u1", email: "batchd@example.com", name: "Batch D User" },
+      state: "state-batchd",
+    });
+    const dev = await provisionDevice(oauth.jar, "tie-box");
+    const agent = await connectMockAgent(dev.device_token, {
+      name: "tie-box",
+      root_dir: "/workspace",
+    });
+    const userId = agent.helloAck.user_id;
+    const hub = env.USER_HUB.getByName(userId);
+
+    // 1. Same-millisecond tie-break + safeDeserializeAttachment (non-OPEN skipped before deserialize, throwing OPEN ignored)
+    //    + webSocketMessage rejecting non-OPEN socket + updateMachine try/catch on serializeAttachment
+    await runInDurableObject(hub, async (instance, state) => {
+      const sameMs = 1_765_000_000_123;
+      const sameIso = new Date(sameMs).toISOString();
+      let sentToOlder = 0;
+      let sentToNewer = 0;
+      let closingDeserialized = 0;
+
+      const closingNotDeserialized = {
+        readyState: WebSocket.CLOSING,
+        deserializeAttachment: () => {
+          closingDeserialized++;
+          throw new Error("should not be deserialized when not OPEN");
+        },
+        serializeAttachment: () => {},
+        send: () => {},
+        close: () => {},
+      } as unknown as WebSocket;
+
+      const throwingOpenWs = {
+        readyState: WebSocket.OPEN,
+        deserializeAttachment: () => {
+          throw new Error("corrupt attachment");
+        },
+        serializeAttachment: () => {},
+        send: () => {},
+        close: () => {},
+      } as unknown as WebSocket;
+
+      const olderSameMsWs = {
+        readyState: WebSocket.OPEN,
+        deserializeAttachment: () => ({
+          deviceId: dev.device_id,
+          userId,
+          name: "tie-box",
+          connectedAt: sameIso,
+          connectedAtMs: sameMs,
+          connectedSeq: 41,
+        }),
+        serializeAttachment: () => {
+          throw new Error("serialize race");
+        },
+        send: () => {
+          sentToOlder++;
+        },
+        close: () => {},
+      } as unknown as WebSocket;
+
+      let capturedCallId = "";
+      const newerSameMsWs = {
+        readyState: WebSocket.OPEN,
+        deserializeAttachment: () => ({
+          deviceId: dev.device_id,
+          userId,
+          name: "tie-box",
+          connectedAt: sameIso,
+          connectedAtMs: sameMs,
+          connectedSeq: 42,
+        }),
+        serializeAttachment: () => {
+          throw new Error("serialize race");
+        },
+        send: (payload: string) => {
+          sentToNewer++;
+          const frame = JSON.parse(payload) as ToolCallFrame;
+          capturedCallId = frame.call_id;
+          queueMicrotask(() => {
+            void instance.webSocketMessage(
+              newerSameMsWs,
+              JSON.stringify({
+                type: "tool_result",
+                call_id: capturedCallId,
+                ok: true,
+                text: "picked-seq-42",
+                duration_ms: 1,
+              } satisfies ToolResultFrame),
+            );
+          });
+        },
+        close: () => {},
+      } as unknown as WebSocket;
+
+      const origGetWebSockets = state.getWebSockets.bind(state);
+      (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets = (
+        tag?: string,
+      ) => {
+        if (!tag || tag === dev.device_id) {
+          return [closingNotDeserialized, throwingOpenWs, newerSameMsWs, olderSameMsWs];
+        }
+        return origGetWebSockets(tag);
+      };
+
+      try {
+        // Same-ms tie-break picks seq=42 over seq=41, skips closingNotDeserialized before deserialize, and survives throwingOpenWs.
+        const res = await instance.invokeTool({
+          callId: "call-same-ms-tie",
+          tool: "read",
+          args: { path: "f.txt", machine: "tie-box" },
+          timeoutMs: 2000,
+        });
+        expect(res.ok).toBe(true);
+        expect(res.text).toBe("picked-seq-42");
+        expect(sentToNewer).toBe(1);
+        expect(sentToOlder).toBe(0);
+        expect(closingDeserialized).toBe(0);
+
+        // updateMachine tolerates serializeAttachment throwing on concurrently closing sockets.
+        const updated = await instance.updateMachine(dev.device_id, { name: "tie-box-renamed" });
+        expect(updated?.name).toBe("tie-box-renamed");
+
+        // webSocketMessage ignores a non-OPEN socket even if superseded is false.
+        let closingHelloClosed = false;
+        const closingNonSuperseded = {
+          readyState: WebSocket.CLOSING,
+          deserializeAttachment: () => ({
+            deviceId: dev.device_id,
+            userId,
+            name: "tie-box-renamed",
+            connectedAt: sameIso,
+          }),
+          serializeAttachment: () => {},
+          send: () => {
+            throw new Error("must not send on closing socket");
+          },
+          close: () => {
+            closingHelloClosed = true;
+          },
+        } as unknown as WebSocket;
+        await instance.webSocketMessage(
+          closingNonSuperseded,
+          JSON.stringify({
+            type: "hello",
+            protocol_version: 1,
+            name: "bad-overwrite",
+            root_dir: "/bad",
+          }),
+        );
+        expect(closingHelloClosed).toBe(true);
+        const afterClosingMsg = await instance.listMachines();
+        expect(afterClosingMsg[0].root_dir).toBe("/workspace");
+      } finally {
+        (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets =
+          origGetWebSockets;
+      }
+    });
+
+    // 2. Post-hibernation maxExistingSeq: simulate nextSocketSeq reset to 0 while an existing socket holds connectedSeq=50.
+    //    Also verify wasLive prevents duplicate SESSION_SUPERSEDED error frames to already-superseded sockets.
+    await runInDurableObject(hub, async (instance, state) => {
+      let supersededSendCalls = 0;
+      const alreadySupersededWs = {
+        readyState: WebSocket.OPEN,
+        deserializeAttachment: () => ({
+          deviceId: dev.device_id,
+          userId,
+          name: "tie-box-renamed",
+          connectedAt: new Date().toISOString(),
+          connectedAtMs: Date.now(),
+          connectedSeq: 50,
+          superseded: true,
+        }),
+        serializeAttachment: () => {},
+        send: () => {
+          supersededSendCalls++;
+        },
+        close: () => {},
+      } as unknown as WebSocket;
+
+      (instance as unknown as { nextSocketSeq: number }).nextSocketSeq = 0;
+      const origGetWebSockets = state.getWebSockets.bind(state);
+      (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets = (
+        tag?: string,
+      ) => {
+        const real = origGetWebSockets(tag);
+        if (!tag || tag === dev.device_id) {
+          return [...real, alreadySupersededWs];
+        }
+        return real;
+      };
+
+      try {
+        const upgradeRes = await instance.fetch(
+          new Request("https://user-hub.internal/agent/connect", {
+            method: "GET",
+            headers: {
+              Upgrade: "websocket",
+              "X-Tether-Device-Id": dev.device_id,
+              "X-Tether-User-Id": userId,
+              "X-Tether-Device-Name": "tie-box-renamed",
+            },
+          }),
+        );
+        expect(upgradeRes.status).toBe(101);
+        expect(supersededSendCalls).toBe(0);
+
+        const realAfter = origGetWebSockets(dev.device_id);
+        const newestAtt = realAfter
+          .map((s) => {
+            try {
+              return s.deserializeAttachment() as { connectedSeq?: number; superseded?: boolean } | null;
+            } catch {
+              return null;
+            }
+          })
+          .find((a) => a && !a.superseded);
+        expect(newestAtt?.connectedSeq).toBeGreaterThan(50);
+        upgradeRes.webSocket?.accept();
+        upgradeRes.webSocket?.close(1000, "cleanup");
+      } finally {
+        (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets =
+          origGetWebSockets;
+      }
+    });
+
+    // 3. handleSocketDisconnect falls back to ctx.getTags(ws)[0] when deserializeAttachment returns null.
+    await runInDurableObject(hub, async (instance, state) => {
+      state.storage.sql.exec("UPDATE machines SET online = 1 WHERE device_id = ?", dev.device_id);
+      const nullAttWs = {
+        readyState: WebSocket.CLOSED,
+        deserializeAttachment: () => null,
+        serializeAttachment: () => {},
+        send: () => {},
+        close: () => {},
+      } as unknown as WebSocket;
+
+      const origGetWebSockets = state.getWebSockets.bind(state);
+      const origGetTags = state.getTags.bind(state);
+      (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets = () =>
+        [];
+      (state as unknown as { getTags: (ws: WebSocket) => string[] }).getTags = (ws: WebSocket) =>
+        ws === nullAttWs ? [dev.device_id] : origGetTags(ws);
+
+      try {
+        await instance.webSocketClose(nullAttWs, 1006, "dropped");
+        const row = state.storage.sql
+          .exec<{ online: number }>("SELECT online FROM machines WHERE device_id = ?", dev.device_id)
+          .one();
+        expect(row.online).toBe(0);
+      } finally {
+        (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets =
+          origGetWebSockets;
+        (state as unknown as { getTags: (ws: WebSocket) => string[] }).getTags = origGetTags;
+      }
+    });
+
+    // 4. revokeDevice & deleteAllUserData: assert kicked / closedSockets counts and wasLive dedup,
+    //    plus L3 revocation tombstone rejecting racing /agent/connect -> DO fetch with 401.
+    const dev2 = await provisionDevice(oauth.jar, "revoke-count-box");
+    const dev3 = await provisionDevice(oauth.jar, "delete-count-box");
+    await runInDurableObject(hub, async (instance, state) => {
+      let liveRevokeSent = 0;
+      let staleRevokeSent = 0;
+      const liveWs = {
+        readyState: WebSocket.OPEN,
+        deserializeAttachment: () => ({
+          deviceId: dev2.device_id,
+          userId,
+          name: "revoke-count-box",
+          connectedAt: new Date().toISOString(),
+        }),
+        serializeAttachment: () => {},
+        send: () => {
+          liveRevokeSent++;
+        },
+        close: () => {},
+      } as unknown as WebSocket;
+      const staleSupersededWs = {
+        readyState: WebSocket.OPEN,
+        deserializeAttachment: () => ({
+          deviceId: dev2.device_id,
+          userId,
+          name: "revoke-count-box",
+          connectedAt: new Date().toISOString(),
+          superseded: true,
+        }),
+        serializeAttachment: () => {},
+        send: () => {
+          staleRevokeSent++;
+        },
+        close: () => {},
+      } as unknown as WebSocket;
+
+      const origGetWebSockets = state.getWebSockets.bind(state);
+      (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets = (
+        tag?: string,
+      ) => (tag === dev2.device_id ? [liveWs, staleSupersededWs] : origGetWebSockets(tag));
+
+      try {
+        const rev = await instance.revokeDevice(dev2.device_id);
+        expect(rev).toEqual({ kicked: 1 });
+        expect(liveRevokeSent).toBe(1);
+        expect(staleRevokeSent).toBe(0);
+
+        // L3: Racing DO.fetch for just-revoked device is immediately rejected with 401 DEVICE_REVOKED.
+        const racingRes = await instance.fetch(
+          new Request("https://user-hub.internal/agent/connect", {
+            method: "GET",
+            headers: {
+              Upgrade: "websocket",
+              "X-Tether-Device-Id": dev2.device_id,
+              "X-Tether-User-Id": userId,
+              "X-Tether-Device-Name": "revoke-count-box",
+            },
+          }),
+        );
+        expect(racingRes.status).toBe(401);
+        expect(await racingRes.json()).toMatchObject({ error: ERROR_CODES.DEVICE_REVOKED });
+      } finally {
+        (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets =
+          origGetWebSockets;
+      }
+
+      // L3: Even if socket was accepted before revocation reached DO, hello re-checks D1 and kicks with 4001.
+      await env.DB.prepare("UPDATE devices SET revoked_at = ? WHERE id = ?")
+        .bind(new Date().toISOString(), dev3.device_id)
+        .run();
+      let sentFrames: string[] = [];
+      let closedCode = 0;
+      const racingHelloWs = {
+        readyState: WebSocket.OPEN,
+        deserializeAttachment: () => ({
+          deviceId: dev3.device_id,
+          userId,
+          name: "delete-count-box",
+          connectedAt: new Date().toISOString(),
+        }),
+        serializeAttachment: () => {},
+        send: (msg: string) => {
+          sentFrames.push(msg);
+        },
+        close: (code?: number) => {
+          closedCode = code ?? 0;
+        },
+      } as unknown as WebSocket;
+
+      await instance.webSocketMessage(
+        racingHelloWs,
+        JSON.stringify({
+          type: "hello",
+          protocol_version: 1,
+          name: "delete-count-box",
+          root_dir: "/tmp",
+        }),
+      );
+      expect(closedCode).toBe(WS_CLOSE_CODES.DEVICE_REVOKED);
+      expect(sentFrames).toHaveLength(1);
+      expect(JSON.parse(sentFrames[0])).toMatchObject({
+        type: "error",
+        code: ERROR_CODES.DEVICE_REVOKED,
+        fatal: true,
+      });
+
+      // deleteAllUserData counts only live sockets and does not re-send to already-superseded sockets.
+      let delLiveSent = 0;
+      let delStaleSent = 0;
+      const liveForDelete = {
+        readyState: WebSocket.OPEN,
+        deserializeAttachment: () => ({
+          deviceId: dev.device_id,
+          userId,
+          name: "tie-box-renamed",
+          connectedAt: new Date().toISOString(),
+        }),
+        serializeAttachment: () => {},
+        send: () => {
+          delLiveSent++;
+        },
+        close: () => {},
+      } as unknown as WebSocket;
+      const staleForDelete = {
+        readyState: WebSocket.OPEN,
+        deserializeAttachment: () => ({
+          deviceId: dev.device_id,
+          userId,
+          name: "tie-box-renamed",
+          connectedAt: new Date().toISOString(),
+          superseded: true,
+        }),
+        serializeAttachment: () => {},
+        send: () => {
+          delStaleSent++;
+        },
+        close: () => {},
+      } as unknown as WebSocket;
+
+      (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets = () => [
+        liveForDelete,
+        staleForDelete,
+      ];
+      try {
+        const del = await instance.deleteAllUserData();
+        expect(del).toEqual({ closedSockets: 1 });
+        expect(delLiveSent).toBe(1);
+        expect(delStaleSent).toBe(0);
       } finally {
         (state as unknown as { getWebSockets: (tag?: string) => WebSocket[] }).getWebSockets =
           origGetWebSockets;

@@ -85,8 +85,14 @@ func (e *LocalExecutor) execRead(ctx context.Context, raw map[string]any) (toolO
 		}
 	}
 
-	f, err := os.Open(resolved)
+	f, err := openFileReadOnlyNoFollow(resolved)
 	if err != nil {
+		if isNoFollowError(err) {
+			return toolOutput{}, &protocol.ProtocolError{
+				Code:    protocol.ErrInvalidArgument,
+				Message: fmt.Sprintf("path %q is a symlink, not a regular file", args.Path),
+			}
+		}
 		return toolOutput{}, mapOSError(err, args.Path)
 	}
 	defer f.Close()
@@ -245,15 +251,18 @@ func (e *LocalExecutor) execRead(ctx context.Context, raw map[string]any) (toolO
 	totalLines := lineNum
 	exactTotal := reachedEOF
 	if !reachedEOF && !stoppedEarly && finfo.Size() <= maxReadScanBytes {
-		remLines, countEOF, countErr := countRemainingLines(ctx, reader, int64(maxReadScanBytes)-scannedBytes)
-		if countErr != nil {
-			if errors.Is(countErr, context.Canceled) || errors.Is(countErr, context.DeadlineExceeded) {
-				return toolOutput{}, countErr
+		remBudget := int64(maxReadScanBytes) - scannedBytes
+		if remBudget > 0 {
+			remLines, countEOF, countErr := countRemainingLines(ctx, reader, remBudget)
+			if countErr != nil {
+				if errors.Is(countErr, context.Canceled) || errors.Is(countErr, context.DeadlineExceeded) {
+					return toolOutput{}, countErr
+				}
+				return toolOutput{}, mapOSError(countErr, args.Path)
 			}
-			return toolOutput{}, mapOSError(countErr, args.Path)
+			totalLines += remLines
+			exactTotal = countEOF
 		}
-		totalLines += remLines
-		exactTotal = countEOF
 	}
 
 	var b strings.Builder
@@ -362,6 +371,9 @@ func trimIncompleteTrailingUTF8(data []byte) []byte {
 
 // countRemainingLines counts remaining lines from r in O(1) memory up to maxBytes.
 func countRemainingLines(ctx context.Context, r io.Reader, maxBytes int64) (lines int, reachedEOF bool, err error) {
+	if maxBytes <= 0 {
+		return 0, false, nil
+	}
 	buf := make([]byte, readStreamBufBytes)
 	var totalRead int64
 	var lastByte byte
@@ -436,11 +448,19 @@ func isBinaryFile(path string) (bool, error) {
 	if !info.Mode().IsRegular() {
 		return false, fmt.Errorf("path %q is not a regular file", path)
 	}
-	f, err := os.Open(path)
+	f, err := openFileReadOnlyNoFollow(path)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !finfo.Mode().IsRegular() {
+		return false, fmt.Errorf("path %q is not a regular file", path)
+	}
 
 	buf := make([]byte, binarySniffBytes)
 	n, err := io.ReadFull(f, buf)

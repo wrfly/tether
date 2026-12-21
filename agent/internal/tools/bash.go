@@ -23,6 +23,7 @@ const (
 	defaultJobBufferBytes    = 512 * 1024 // 512 KiB per stream
 	defaultCompletedTTL      = 10 * time.Minute
 	defaultKillGracePeriod   = 2 * time.Second
+	defaultWaitDelay         = 2 * time.Second
 	maxBashStatusWaitSec     = 15
 )
 
@@ -36,6 +37,9 @@ type JobManagerOptions struct {
 	MaxBufferBytes    int
 	CompletedTTL      time.Duration
 	KillGracePeriod   time.Duration
+	// WaitDelay bounds how long cmd.Wait waits for stdout/stderr I/O pipes to close
+	// after the main process exits (prevents detached grandchildren from hanging <-j.done).
+	WaitDelay time.Duration
 	// Now overrides time.Now for TTL cleanup tests.
 	Now func() time.Time
 }
@@ -50,6 +54,7 @@ type JobManager struct {
 	maxBufferBytes    int
 	completedTTL      time.Duration
 	killGrace         time.Duration
+	waitDelay         time.Duration
 	now               func() time.Time
 	shell             string
 }
@@ -74,6 +79,9 @@ func NewJobManager(opts JobManagerOptions) *JobManager {
 	if opts.KillGracePeriod <= 0 {
 		opts.KillGracePeriod = defaultKillGracePeriod
 	}
+	if opts.WaitDelay <= 0 {
+		opts.WaitDelay = defaultWaitDelay
+	}
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
@@ -91,6 +99,7 @@ func NewJobManager(opts JobManagerOptions) *JobManager {
 		maxBufferBytes:    opts.MaxBufferBytes,
 		completedTTL:      opts.CompletedTTL,
 		killGrace:         opts.KillGracePeriod,
+		waitDelay:         opts.WaitDelay,
 		now:               opts.Now,
 		shell:             shell,
 	}
@@ -200,6 +209,7 @@ func (m *JobManager) startJob(command, cwd string, maxRuntime time.Duration) (*b
 	cmd.Dir = cwd
 	cmd.Stdout = job.stdout
 	cmd.Stderr = job.stderr
+	cmd.WaitDelay = m.waitDelay
 	setProcGroup(cmd)
 
 	if err := cmd.Start(); err != nil {
@@ -223,6 +233,10 @@ func (m *JobManager) startJob(command, cwd string, maxRuntime time.Duration) (*b
 			var ee *exec.ExitError
 			if errors.As(waitErr, &ee) {
 				exitCode = ee.ExitCode()
+			} else if errors.Is(waitErr, exec.ErrWaitDelay) {
+				// Main process exited cleanly (0); pipes were closed after WaitDelay
+				// because a detached grandchild still held stdout/stderr open.
+				exitCode = 0
 			} else {
 				exitCode = -1
 			}
@@ -233,7 +247,7 @@ func (m *JobManager) startJob(command, cwd string, maxRuntime time.Duration) (*b
 		job.exitCode = exitCode
 		if job.termReason != "" {
 			job.status = job.termReason
-		} else if waitErr == nil {
+		} else if waitErr == nil || errors.Is(waitErr, exec.ErrWaitDelay) {
 			job.status = protocol.JobStatusCompleted
 		} else {
 			job.status = protocol.JobStatusFailed

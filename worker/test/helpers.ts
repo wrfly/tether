@@ -119,6 +119,7 @@ export async function signInWithMockGoogle(
         return Response.json({
           sub: user.sub,
           email: user.email,
+          email_verified: true,
           name: user.name,
           picture: "https://example.com/avatar.png",
         });
@@ -206,7 +207,7 @@ export async function completeOAuthFlow(options: {
         return Response.json({ access_token: `gtok-${options.user.sub}` });
       }
       if (url === "https://openidconnect.googleapis.com/v1/userinfo") {
-        return Response.json(options.user);
+        return Response.json({ ...options.user, email_verified: true });
       }
       return null;
     },

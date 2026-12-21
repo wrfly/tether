@@ -131,7 +131,7 @@ func (e *LocalExecutor) execGrep(ctx context.Context, raw map[string]any) (toolO
 			return nil
 		}
 
-		f, err := os.Open(filePath)
+		f, err := openFileReadOnlyNoFollow(filePath)
 		if err != nil {
 			return nil
 		}

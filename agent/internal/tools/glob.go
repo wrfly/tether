@@ -19,6 +19,22 @@ const (
 	maxBraceExpansions    = 64
 )
 
+var (
+	// Configurable safety ceilings for directory walks (overridable in tests).
+	maxGlobScannedEntries = 50000
+	maxGlobCandidates     = 10000
+)
+
+func pathOrPatternMentionsDotGit(p string) bool {
+	norm := filepath.ToSlash(strings.TrimSpace(p))
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".git" {
+			return true
+		}
+	}
+	return false
+}
+
 type globEntry struct {
 	relPath string
 	modTime time.Time
@@ -78,11 +94,20 @@ func (e *LocalExecutor) execGlob(ctx context.Context, raw map[string]any) (toolO
 		}
 	}
 
-	var matches []globEntry
+	skipDotGit := !pathOrPatternMentionsDotGit(args.Pattern) && !pathOrPatternMentionsDotGit(searchPath)
+
+	var (
+		matches        []globEntry
+		scannedEntries int
+		scanCapped     bool
+	)
 	visitedDirs := map[string]bool{baseDir: true}
 
 	var walk func(dir string, relPrefix string) error
 	walk = func(dir string, relPrefix string) error {
+		if scanCapped {
+			return nil
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -92,10 +117,22 @@ func (e *LocalExecutor) execGlob(ctx context.Context, raw map[string]any) (toolO
 			return nil
 		}
 		for _, entry := range entries {
+			if scanCapped {
+				return nil
+			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			name := entry.Name()
+			if skipDotGit && name == ".git" {
+				continue
+			}
+			if maxGlobScannedEntries > 0 && scannedEntries >= maxGlobScannedEntries {
+				scanCapped = true
+				return nil
+			}
+			scannedEntries++
+
 			fullPath := filepath.Join(dir, name)
 			relToBase := name
 			if relPrefix != "" {
@@ -148,6 +185,10 @@ func (e *LocalExecutor) execGlob(ctx context.Context, raw map[string]any) (toolO
 					relPath: relToRoot,
 					modTime: info.ModTime(),
 				})
+				if maxGlobCandidates > 0 && len(matches) >= maxGlobCandidates {
+					scanCapped = true
+					return nil
+				}
 			}
 		}
 		return nil
@@ -166,7 +207,7 @@ func (e *LocalExecutor) execGlob(ctx context.Context, raw map[string]any) (toolO
 	})
 
 	total := len(matches)
-	capped := false
+	capped := scanCapped
 	shown := matches
 	if total > maxResults {
 		shown = matches[:maxResults]
@@ -180,18 +221,25 @@ func (e *LocalExecutor) execGlob(ctx context.Context, raw map[string]any) (toolO
 		}
 		b.WriteString(m.relPath)
 	}
-	if capped {
+	if scanCapped {
+		fmt.Fprintf(&b, "\n... (showing %d of %d+ matches; scan limit reached)", len(shown), total)
+	} else if capped {
 		fmt.Fprintf(&b, "\n... (showing %d of %d matches)", len(shown), total)
+	}
+
+	data := map[string]any{
+		"total_matches": total,
+		"returned":      len(shown),
+		"capped":        capped,
+		"truncated":     false,
+	}
+	if scanCapped {
+		data["scan_capped"] = true
 	}
 
 	return toolOutput{
 		text: b.String(),
-		data: map[string]any{
-			"total_matches": total,
-			"returned":      len(shown),
-			"capped":        capped,
-			"truncated":     false,
-		},
+		data: data,
 	}, nil
 }
 

@@ -223,3 +223,76 @@ func TestReadEditGrepOversizedFiles(t *testing.T) {
 		t.Fatalf("expected grep to match line 2 after draining >1MiB line 1, got %+v", res)
 	}
 }
+
+func TestOpenFileReadOnlyNoFollowTOCTOU(t *testing.T) {
+	root := t.TempDir()
+	regPath := filepath.Join(root, "real.txt")
+	if err := os.WriteFile(regPath, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(root, "link.txt")
+	if err := os.Symlink(regPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(root, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regular file opens normally.
+	f, err := openFileReadOnlyNoFollow(regPath)
+	if err != nil {
+		t.Fatalf("openFileReadOnlyNoFollow regular file: %v", err)
+	}
+	_ = f.Close()
+
+	// Symlink is rejected with ELOOP (O_NOFOLLOW).
+	if sf, serr := openFileReadOnlyNoFollow(linkPath); serr == nil {
+		_ = sf.Close()
+		t.Fatalf("expected O_NOFOLLOW to reject symlink")
+	} else if !isNoFollowError(serr) {
+		t.Fatalf("expected ELOOP/no-follow error on symlink, got: %v", serr)
+	}
+
+	// FIFO opens immediately without blocking (O_NONBLOCK) and is detected as non-regular via f.Stat().
+	done := make(chan error, 1)
+	go func() {
+		pf, perr := openFileReadOnlyNoFollow(fifoPath)
+		if perr != nil {
+			done <- perr
+			return
+		}
+		defer pf.Close()
+		st, serr := pf.Stat()
+		if serr != nil {
+			done <- serr
+			return
+		}
+		if st.Mode().IsRegular() {
+			done <- fmt.Errorf("expected FIFO not to be regular file")
+			return
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("openFileReadOnlyNoFollow FIFO check failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("openFileReadOnlyNoFollow blocked on FIFO despite O_NONBLOCK")
+	}
+}
+
+func TestCountRemainingLinesNonPositiveBudget(t *testing.T) {
+	for _, budget := range []int64{0, -1, -1024} {
+		r := strings.NewReader("line1\nline2\nline3\n")
+		lines, eof, err := countRemainingLines(context.Background(), r, budget)
+		if err != nil || lines != 0 || eof {
+			t.Fatalf("budget=%d: got (lines=%d, eof=%v, err=%v), want (0, false, nil)", budget, lines, eof, err)
+		}
+		if r.Len() != len("line1\nline2\nline3\n") {
+			t.Fatalf("budget=%d: expected reader not to be consumed, remaining=%d", budget, r.Len())
+		}
+	}
+}

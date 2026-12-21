@@ -44,6 +44,35 @@ func TestRenderSystemdUnitAndEscaping(t *testing.T) {
 	if _, err := RenderSystemdUnit(bad); err == nil {
 		t.Fatalf("expected error on newline injection in Dir")
 	}
+
+	// Trailing backslash (with or without trailing spaces) must not become a systemd line continuation.
+	for _, dir := range []string{`/home/alice/trail\`, `/home/alice/trail\   `, `/home/alice/%pct\`} {
+		trailSpec := spec
+		trailSpec.Dir = dir
+		trailUnit, err := RenderSystemdUnit(trailSpec)
+		if err != nil {
+			t.Fatalf("RenderSystemdUnit(%q): %v", dir, err)
+		}
+		var wdLine string
+		for _, line := range strings.Split(trailUnit, "\n") {
+			if strings.HasPrefix(line, "WorkingDirectory=") {
+				wdLine = line
+				break
+			}
+		}
+		if wdLine == "" {
+			t.Fatalf("missing WorkingDirectory line for %q", dir)
+		}
+		if strings.HasSuffix(strings.TrimRight(wdLine, " \t"), `\`) {
+			t.Fatalf("WorkingDirectory line ends with continuation backslash: %q", wdLine)
+		}
+		if !strings.HasSuffix(wdLine, "/") {
+			t.Fatalf("expected trailing '/' guard on %q, got %q", dir, wdLine)
+		}
+		if !strings.Contains(trailUnit, "\nRestart=on-failure\n") {
+			t.Fatalf("Restart=on-failure line missing or corrupted:\n%s", trailUnit)
+		}
+	}
 }
 
 func TestRenderLaunchdPlistAndXMLEscaping(t *testing.T) {

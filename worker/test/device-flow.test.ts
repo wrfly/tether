@@ -376,6 +376,11 @@ describe("CLI Device Flow & Web Device Management Console", () => {
             avatar_url: null,
           });
         }
+        if (url === "https://api.github.com/user/emails") {
+          return Response.json([
+            { email: "gh-device@example.com", primary: true, verified: true },
+          ]);
+        }
         return null;
       },
       () =>
@@ -511,5 +516,65 @@ describe("CLI Device Flow & Web Device Management Console", () => {
     const jsBody = await jsRes.text();
     expect(jsBody).not.toContain("clear-audit");
     expect(jsBody).not.toContain("/api/audit");
+  });
+
+  it("[L5] prunes expired device_codes rows in D1 on issuance and expired polling", async () => {
+    // Seed an expired row directly in D1.
+    await env.DB.prepare(
+      `INSERT INTO device_codes (
+        device_code_hash, user_code, device_name, status, expires_at, created_at
+      ) VALUES (?, ?, ?, 'pending', ?, ?)`,
+    )
+      .bind(
+        "expired-hash-prune-1",
+        "EXP1-PRUN",
+        "stale-box",
+        "2020-01-01T00:00:00.000Z",
+        "2020-01-01T00:00:00.000Z",
+      )
+      .run();
+
+    // Issuing a fresh device code prunes expired rows while keeping the fresh row.
+    const freshRes = await exports.default.fetch(`${TEST_ORIGIN}/api/device/code`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_name: "fresh-box" }),
+    });
+    expect(freshRes.status).toBe(200);
+    const fresh = (await freshRes.json()) as DeviceCodeResponse;
+
+    const prunedRow = await env.DB.prepare(
+      "SELECT device_code_hash FROM device_codes WHERE device_code_hash = ?",
+    )
+      .bind("expired-hash-prune-1")
+      .first();
+    expect(prunedRow).toBeNull();
+
+    const keptRow = await env.DB.prepare(
+      "SELECT user_code FROM device_codes WHERE user_code = ?",
+    )
+      .bind(fresh.user_code)
+      .first<{ user_code: string }>();
+    expect(keptRow?.user_code).toBe(fresh.user_code);
+
+    // Expiring and polling fresh code returns expired_token and deletes the row.
+    await env.DB.prepare("UPDATE device_codes SET expires_at = ? WHERE user_code = ?")
+      .bind("2020-01-01T00:00:00.000Z", fresh.user_code)
+      .run();
+
+    const pollRes = await exports.default.fetch(`${TEST_ORIGIN}/api/device/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_code: fresh.device_code }),
+    });
+    expect(pollRes.status).toBe(400);
+    expect(await pollRes.json<DeviceTokenErrorResponse>()).toEqual({ error: "expired_token" });
+
+    const deletedAfterPoll = await env.DB.prepare(
+      "SELECT user_code FROM device_codes WHERE user_code = ?",
+    )
+      .bind(fresh.user_code)
+      .first();
+    expect(deletedAfterPoll).toBeNull();
   });
 });
